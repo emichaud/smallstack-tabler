@@ -32,6 +32,47 @@ name and are kept only for history.
 
 ## [Unreleased]
 
+## [0.35.1-tabler.1] - 2026-12-06
+
+Carries upstream **v0.35.1**, up from v0.33.2: dataset filters that mean one
+thing everywhere (whole-day and relative dates, time-of-day comparisons,
+values checked when saved, `dashboards_filter_changes`), versioned dashboard
+layout writes and single-card edits, View as (read-only) for superusers,
+`required_permission` and one gate per model, provider-neutral directory
+sign-in behind a proxy, superuser-only backups, email linking off by default,
+widgets with their own card body, log paging, Django 6.1.4 (security), and
+`make test` in parallel. See [`CHANGELOG.md`](CHANGELOG.md) and
+[`UPGRADING.md`](UPGRADING.md).
+
+### Added
+- `tabler/base.html` shows the **View as** bar while a superuser views the
+  site as someone, as upstream's `smallstack/base.html` now does.
+- The Tabler `smallstack/dashboard.html` override renders a widget's own body
+  (`DashboardWidget.template_name`), the title stretched over the card so links
+  in the body still work.
+
+### Changed
+- `tabler_overrides.css`: the `--pressed-*` / `--toggle-border` tokens the
+  condition builder's chips and segmented bars use (light and dark), `.btn-sm`
+  on SmallStack-class buttons, `.dashboard-widget--custom`, and the base
+  `.dashboard-widget` card rules.
+
+### Fixed
+- Dashboard widget cards (`/smallstack/` and the Explorer index) rendered as
+  bare links with no padding, border or status stripe: the base widget-card
+  rules had never been ported from `components.css`. They now take Tabler's
+  card look.
+
+### Notes
+- One conflict: `pyproject.toml` pytest `addopts`. Took upstream's (coverage
+  moves to `make coverage`, tests run under pytest-xdist) and kept this fork's
+  `-m 'not starter_content'`.
+- Three migrations apply on `make migrate` (`access.0009`, `accounts.0004`
+  case-insensitive unique email, `activity.0006`). `accounts.0004` refuses to
+  run if two accounts share an email differing only in case.
+- Verified: `make lint` (ruff, mypy, skill index), `manage.py check`, and
+  `make test` (5999 passed, 16 skipped).
+
 ## [0.33.2-tabler.2] - 2026-11-25
 
 A Tabler-only build on upstream v0.33.2: the CSP stopgap is gone.

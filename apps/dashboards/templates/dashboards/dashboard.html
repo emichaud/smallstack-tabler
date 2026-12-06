@@ -36,7 +36,7 @@
 {% endblock %}
 
 {% block content %}
-<div id="dash-page" data-layout-url="{% url 'dashboards_layout' dashboard.slug %}" data-schema-url="{% url 'dashboards_api_dataset_schema' 'DATASET' %}">
+<div id="dash-page" data-layout-url="{% url 'dashboards_layout' dashboard.slug %}" data-remove-url="{% url 'dashboards_cell_remove' dashboard.slug 'CELL' %}" data-add-url="{% url 'dashboards_api_board_cells' dashboard.slug %}" data-schema-url="{% url 'dashboards_api_dataset_schema' 'DATASET' %}">
     {% csrf_token %}
     {% comment %}Above the cards: only the period they're read over. The dashboard's other controls are in the page header (includes/dashboard_controls.html).{% endcomment %}
     {% if has_period_cells %}{# no card reads a period (widgets, notes): no period bar #}
@@ -56,7 +56,7 @@
     {% endif %}
     {% if can_edit %}
     <div class="dash-edit-band" role="region" aria-label="Arranging cards">
-        <p><strong>Arranging cards.</strong> Drag a card to move it, drag its corner to resize. Changes apply when you save.</p>
+        <p><strong>Arranging cards.</strong> Drag a card to move it, drag its corner to resize. Changes apply when you save; adding a card saves the layout so far.</p>
         <span class="dash-edit-bar">
             <button type="button" class="btn-outline btn-sm" id="dash-add">Add card</button>
             <button type="button" class="btn-outline btn-sm" id="dash-cancel">Cancel</button>
@@ -149,12 +149,6 @@
             <select name="metric" class="vTextField" id="dash-add-metric"></select>
         </label>
         <p class="dash-hint" data-for="metric">Don't see it? <a href="{% url 'dashboards/metrics-create' %}">Build a metric</a> first.</p>
-        <label data-for="dimension">Group by
-            <select name="dimension" class="vTextField" id="dash-add-dimension"></select>
-        </label>
-        <label data-for="limit">Groups shown
-            <input type="number" name="limit" min="1" max="12" value="5" class="vTextField">
-        </label>
         <label data-for="widget">Widget
             <select name="widget" class="vTextField" id="dash-add-widget"></select>
         </label>

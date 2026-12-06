@@ -15,7 +15,10 @@ from __future__ import annotations
 
 import logging
 from dataclasses import dataclass
-from typing import Any, Callable, Iterator, Optional
+from typing import TYPE_CHECKING, Any, Callable, Iterator, Optional
+
+if TYPE_CHECKING:
+    from apps.smallstack.model_permissions import PermissionGate
 
 logger = logging.getLogger(__name__)
 
@@ -69,6 +72,32 @@ class DatasetDef:
     # builder offers unit-appropriate formats. Undeclared columns fall back to
     # a name heuristic (``*_seconds`` → seconds, ``*_minutes`` → minutes).
     units: Optional[dict] = None
+    # A gate beyond ``access`` on every dataset surface (browse, REST, MCP,
+    # metrics, dashboards, reports, calendars): a permission, a list of them
+    # (all needed) or ``callable(request) -> bool``. A dataset doesn't go
+    # through its model's CRUDView, so a view's ``required_permission`` or
+    # narrowing mixin doesn't reach it; repeat the gate here
+    # (``datasets.W001`` flags one that doesn't).
+    required_permission: PermissionGate | None = None
+    # The deliberate opposite: this dataset is meant to be readable by people
+    # its model's CRUDView refuses (a staff-wide total over restricted rows).
+    # Silences ``datasets.W001``; says so in the code instead of by omission.
+    wider_than_view: bool = False
+    # Whether the rows depend on who asks (the fn scopes them by request.user).
+    # A number captured as one person (a shared goal list's history, taken as
+    # its maker) is then never shown to another. None = guessed: any dataset
+    # whose fn takes the request (see :func:`rows_per_user`).
+    per_user: Optional[bool] = None
+    # Filterable text columns that hold free text (a message, a note, an
+    # error): always a "contains…" text box, never probed for a dropdown of
+    # distinct values (a probe over a log table is a full scan, and its values
+    # aren't choices). A model ``TextField`` is treated so without being listed.
+    free_text: Optional[list] = None
+    # For a foreign-key column past the dropdown ceiling, the linked model's
+    # fields its label (``str()``) is made of: ``{"depot": ["name"]}``. Only
+    # narrows the search in the database; a match is always checked against
+    # the label itself, so nothing the viewer isn't shown can match.
+    search_labels: Optional[dict] = None
 
     def __post_init__(self) -> None:
         if not self.label:
@@ -115,6 +144,11 @@ def dataset(
     link: Any = None,
     access: str = "staff",
     units: Optional[dict] = None,
+    required_permission: PermissionGate | None = None,
+    wider_than_view: bool = False,
+    per_user: Optional[bool] = None,
+    free_text: Optional[list] = None,
+    search_labels: Optional[dict] = None,
 ) -> Callable[[Callable], Callable]:
     """Decorator: register a function returning a QuerySet as a named dataset.
 
@@ -144,11 +178,29 @@ def dataset(
     reports: ``"staff"`` (default) or ``"auth"`` (any signed-in user — scope
     rows per user via the ``request`` arg). See :func:`user_may_read`.
 
+    ``per_user=`` says whether the rows depend on who asks (the fn scopes by
+    ``request.user``); unset, it is guessed true for any dataset whose fn
+    takes the request (:func:`rows_per_user`). A number captured as one person
+    over it is never shown to another.
+
+    ``free_text=`` lists filterable text columns that hold free text (a
+    message, a note): each is a "contains…" box and its bare key a substring
+    match, and its values are never probed for a dropdown. A model
+    ``TextField`` is free text without being listed.
+
     ``units=`` names a column's semantic unit (``"seconds"``, ``"minutes"``,
     ``"currency"``, ``"percent"``, …), shown as the schema column's ``unit``.
+
+    ``required_permission=`` gates every dataset surface on a permission, a
+    list of them, or ``callable(request) -> bool`` (the request may carry only
+    ``.user``). Declare it when the model's CRUDView declares one: a dataset
+    doesn't go through the view. ``wider_than_view=True`` says instead that
+    the dataset is meant to be readable by people the view refuses.
     """
     if access not in ACCESS_LEVELS:
         raise ValueError(f"@dataset({key!r}): access must be one of {sorted(ACCESS_LEVELS)}, got {access!r}")
+    if required_permission is not None and wider_than_view:
+        raise ValueError(f"@dataset({key!r}): required_permission and wider_than_view=True contradict each other")
     if filters is not None:
         import warnings
 
@@ -177,11 +229,34 @@ def dataset(
                 link=link,
                 access=access,
                 units=units,
+                required_permission=required_permission,
+                wider_than_view=wider_than_view,
+                per_user=per_user,
+                free_text=list(free_text) if free_text else None,
+                search_labels=search_labels,
             )
         )
         return fn
 
     return decorator
+
+
+def rows_per_user(dfn: "DatasetDef") -> bool:
+    """Whether *dfn*'s rows can differ by who asks: its ``per_user``, or when
+    unset, whether its function takes the request at all, whatever the tier
+    (X1-3: a staff dataset can narrow rows between staff members too, e.g. an
+    approval kind's view permission). A number computed as one person over such
+    a dataset is theirs alone (``apps.dashboards`` masks a capture of it for
+    anyone else); declare ``per_user=False`` when the request is taken but the
+    rows are the same for everyone who may read them."""
+    if dfn.per_user is not None:
+        return dfn.per_user
+    import inspect
+
+    try:
+        return len(inspect.signature(dfn.fn).parameters) >= 1
+    except (TypeError, ValueError):
+        return True
 
 
 #: The in-app read tiers a dataset may declare (see ``DatasetDef.access``).
@@ -209,12 +284,18 @@ def user_may_view_model(dfn: "DatasetDef", user: Any) -> bool:
     API tokens and the other access models always do; otherwise when the
     model's CRUDView sets ``model_permissions``) needs that model's ``view``
     permission on every dataset surface, staff included, so a dataset can't
-    show what the model's own pages refuse. ``user=None`` is a trusted
-    internal call. A dataset whose model can't be resolved is refused.
+    show what the model's own pages refuse. The dataset's own
+    ``required_permission``, when declared, must pass too. ``user=None`` is a
+    trusted internal call. A dataset whose model can't be resolved is refused.
     """
     if user is None:
         return True
-    from apps.smallstack.model_permissions import has_model_permission, model_checks_permissions
+    from types import SimpleNamespace
+
+    from apps.smallstack.model_permissions import has_model_permission, model_checks_permissions, passes_gate
+
+    if not passes_gate(dfn.required_permission, SimpleNamespace(user=user), owner=f"dataset {dfn.key!r}"):
+        return False
 
     from .core import get_dataset
 

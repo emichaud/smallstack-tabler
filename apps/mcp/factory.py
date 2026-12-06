@@ -66,7 +66,14 @@ def _has_staff_mixin(view_cls) -> bool:
 
 def _permission_refusal(view_cls, request, action: str) -> dict[str, Any] | None:
     """A ``not_permitted`` error when the view checks Django model permissions
-    (``model_permissions``) and the caller lacks ``action`` on its model."""
+    (``model_permissions``) and the caller lacks ``action`` on its model, or
+    the view is gated by something it doesn't hold (``required_permission``)
+    or by a mixin MCP can't evaluate."""
+    refusal = view_cls.off_page_refusal()
+    if refusal:
+        return _tool_error("not_permitted", refusal)
+    if not view_cls.passes_required_permission(request):
+        return _tool_error("not_permitted", f"you don't have {view_cls.missing_permission(request)}")
     if view_cls.has_model_permission(request, action):
         return None
     return _tool_error("not_permitted", f"you need the {action} permission on {view_cls.model.__name__}")
@@ -245,6 +252,10 @@ def _build_form_input_schema(view_cls, *, include_pk: bool = False) -> dict[str,
         except Exception:
             logger.exception("Failed to introspect form_class for %s", view_cls)
 
+    for fname, text in (getattr(view_cls, "mcp_field_descriptions", None) or {}).items():
+        if fname in props:
+            props[fname]["description"] = str(text)
+
     out: dict[str, Any] = {
         "type": "object",
         "properties": props,
@@ -264,6 +275,12 @@ def _build_form_input_schema(view_cls, *, include_pk: bool = False) -> dict[str,
 # ---------------------------------------------------------------------------
 # Tool builders (one per Action)
 # ---------------------------------------------------------------------------
+
+
+def _shown(view_cls, request, data: dict) -> dict:
+    """The row as the caller may see it (a CRUDView's ``api_row_for``; REST's ``_shown``)."""
+    hook = getattr(view_cls, "api_row_for", None)
+    return hook(request, data) if hook is not None else data
 
 
 def _build_list_tool(view_cls, *, base: str):
@@ -325,7 +342,7 @@ def _build_list_tool(view_cls, *, base: str):
             "count": len(rows),
             "total": qs.count(),
             "limit": limit,
-            "results": [serialize(obj, fields, extra, expand) for obj in rows],
+            "results": [_shown(view_cls, request, serialize(obj, fields, extra, expand)) for obj in rows],
         }
 
     desc = _action_description(view_cls, Action.LIST)
@@ -460,7 +477,7 @@ def _build_get_tool(view_cls, *, singular: str):
         fields = view_cls._get_detail_fields() or view_cls.fields
         extra = getattr(view_cls, "api_extra_fields", [])
         expand = set(getattr(view_cls, "api_expand_fields", []) or [])
-        return serialize(obj, fields, extra, expand)
+        return _shown(view_cls, request, serialize(obj, fields, extra, expand))
 
     schema = _object_id_schema(view_cls)
     desc = _action_description(view_cls, Action.DETAIL)
@@ -500,7 +517,7 @@ def _build_create_tool(view_cls, *, singular: str):
         fields = view_cls._get_detail_fields() or view_cls.fields
         extra = getattr(view_cls, "api_extra_fields", [])
         expand = set(getattr(view_cls, "api_expand_fields", []) or [])
-        return serialize(obj, fields, extra, expand)
+        return _shown(view_cls, request, serialize(obj, fields, extra, expand))
 
     schema = _build_form_input_schema(view_cls)
     desc = _action_description(view_cls, Action.CREATE)
@@ -537,14 +554,22 @@ def _build_update_tool(view_cls, *, singular: str):
 
         form = build_form(form_class, merged, instance=obj, user=ctx.user)
         if not form.is_valid():
+            if getattr(form, "conflict", False):  # changed since the caller read it (REST: 409)
+                message = "the row changed since you read it; nothing was saved"
+                return _tool_error("conflict", message, fields=form.errors)
             return _tool_error("validation_error", "the submitted fields are not valid", fields=form.errors)
-        obj = form.save()
+        from apps.smallstack.exceptions import Conflict
+
+        try:
+            obj = form.save()
+        except Conflict as exc:  # changed between the form's check and the write (X1-1)
+            return _tool_error("conflict", str(exc), fields={exc.field: [str(exc)]})
         view_cls.on_form_valid(request, form, obj, is_create=False)
         log_write(ctx.user, obj, CHANGE, "MCP")
         fields = view_cls._get_detail_fields() or view_cls.fields
         extra = getattr(view_cls, "api_extra_fields", [])
         expand = set(getattr(view_cls, "api_expand_fields", []) or [])
-        return serialize(obj, fields, extra, expand)
+        return _shown(view_cls, request, serialize(obj, fields, extra, expand))
 
     schema = _build_form_input_schema(view_cls, include_pk=True)
     desc = _action_description(view_cls, Action.UPDATE)

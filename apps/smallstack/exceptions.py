@@ -14,6 +14,8 @@ while the *reachable* failure — any downstream app's endpoint calling
 
 from __future__ import annotations
 
+from django.core.exceptions import PermissionDenied
+
 
 class FeatureDisabled(Exception):
     """A feature's master switch is off (→ ``503 Service Unavailable``).
@@ -27,3 +29,31 @@ class FeatureDisabled(Exception):
 
     #: Optional machine-readable hint, surfaced as ``code`` in the envelope.
     code: str = "feature_disabled"
+
+
+class Refusal(PermissionDenied):
+    """A ``PermissionDenied`` whose message is written for the person refused.
+
+    The browser 403 page (:func:`apps.smallstack.error_views.permission_denied`)
+    shows ``str(exc)`` for a ``Refusal`` and the generic sentence for any other
+    ``PermissionDenied``, so text from a library or an internal check never
+    reaches the page. Raise it where the message helps the user act, e.g.
+    "You don't have the permission InvoiceCRUDView requires (shop.view_financials)".
+    Everything else about it is ``PermissionDenied``: REST, MCP and middleware
+    treat it the same.
+    """
+
+
+class Conflict(Exception):
+    """The row changed since the caller read it, so the write was not made
+    (→ ``409 Conflict`` on REST, a ``conflict`` refusal over MCP).
+
+    Raised from a form's ``save()`` (or the model's) when a compare-and-set
+    fails *inside* the write's transaction: a check in ``clean()`` alone can't
+    stop two writers that both read the same version (Test Lab X1-1).
+    ``str(exc)`` is the client-visible message; ``field`` names the input the
+    caller should refresh (``version``)."""
+
+    def __init__(self, message: str, field: str = "version") -> None:
+        super().__init__(message)
+        self.field = field

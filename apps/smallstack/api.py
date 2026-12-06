@@ -440,10 +440,10 @@ def authenticate_api_request(
             if check.process_view(request, None, (), {}) is not None:  # type: ignore[arg-type]
                 if not getattr(dj_settings, "SMALLSTACK_API_SESSION_CSRF", True):
                     # The one-release escape hatch: let it through, and say
-                    # which caller to fix (removed in 0.34.0).
+                    # which caller to fix (removed in 0.36.0).
                     logger.warning(
                         "api: %s %s on a session without a valid CSRF token (%s) was allowed because "
-                        "SMALLSTACK_API_SESSION_CSRF=False; send X-CSRFToken before 0.34.0 refuses it",
+                        "SMALLSTACK_API_SESSION_CSRF=False; send X-CSRFToken before 0.36.0 refuses it",
                         request.method,
                         request.path,
                         check.reason,
@@ -475,6 +475,14 @@ def _check_api_permissions(request, crud_config, method="GET"):
         if issubclass(mixin, StaffRequiredMixin) or mixin.__name__ == "StaffRequiredMixin":
             if not request.user.is_staff:
                 return _error("Staff access required", 403)
+
+    # A mixin that narrows access past staff gates the page, but this layer
+    # can't run it: refuse rather than serve what the page refuses.
+    refusal = crud_config.off_page_refusal()
+    if refusal:
+        return _error(refusal, 403)
+    if not crud_config.passes_required_permission(request):
+        return _error(f"You don't have {crud_config.missing_permission(request)}", 403)
 
     # Django model permissions, when the view opts in: the method names the
     # action (GET view, POST add, PUT/PATCH change, DELETE delete).
@@ -813,6 +821,14 @@ def _compute_aggregations(request: HttpRequest, qs, crud_config) -> tuple[dict, 
 # ---------------------------------------------------------------------------
 # Serialization
 # ---------------------------------------------------------------------------
+
+
+def _shown(crud_config, request, data: dict) -> dict:
+    """*data* as *request*'s user may see it: a CRUDView's ``api_row_for(request,
+    data)`` hook may hide what that person can't read (a dashboard's cards over
+    data they have no access to). Output only; never what is saved."""
+    hook = getattr(crud_config, "api_row_for", None)
+    return hook(request, data) if hook is not None else data
 
 
 def _serialize(
@@ -1196,7 +1212,8 @@ def _make_api_detail_view(crud_config):
 
         if request.method == "GET":
             fields = crud_config._get_detail_fields() or crud_config.fields
-            return JsonResponse(_serialize(obj, fields, crud_config.api_extra_fields, expand_fields))
+            data = _serialize(obj, fields, crud_config.api_extra_fields, expand_fields)
+            return JsonResponse(_shown(crud_config, request, data))
 
         elif request.method in ("PUT", "PATCH"):
             if Action.UPDATE not in crud_config.actions:
@@ -1373,7 +1390,10 @@ def _api_list(request, crud_config):
         qs = qs.only(*only_fields)
 
     items, page_meta = _paginate(request, qs, page_size=crud_config._resolve_paginate_by() or _DEFAULT_PAGE_SIZE)
-    results: list[dict] = [_serialize(obj, fields, crud_config.api_extra_fields, expand_fields) for obj in items]
+    results: list[dict] = [
+        _shown(crud_config, request, _serialize(obj, fields, crud_config.api_extra_fields, expand_fields))
+        for obj in items
+    ]
 
     # agg_extra (sum_*, avg_*, count_by, …) merges last, matching the prior .update() order.
     return JsonResponse({**page_meta, "results": results, **agg_extra})
@@ -1417,7 +1437,11 @@ def _api_create(request, crud_config):
         expand_fields = _resolve_expand_fields(request, crud_config)
         fields = crud_config._get_detail_fields() or crud_config.fields
         return JsonResponse(
-            _with_ignored(_serialize(obj, fields, crud_config.api_extra_fields, expand_fields), raw, form),
+            _with_ignored(
+                _shown(crud_config, request, _serialize(obj, fields, crud_config.api_extra_fields, expand_fields)),
+                raw,
+                form,
+            ),
             status=201,
         )
     return JsonResponse({"errors": form.errors}, status=400)
@@ -1450,15 +1474,25 @@ def _api_update(request, obj, crud_config):
     # tenant's row must fail validation here, not just on the HTML surface.
     form = build_form(form_class, data, instance=obj, user=getattr(request, "user", None))
     if form.is_valid():
-        obj = form.save()
+        from .exceptions import Conflict
+
+        try:
+            obj = form.save()
+        except Conflict as exc:  # changed between the form's check and the write (X1-1)
+            return JsonResponse({"errors": {exc.field: [str(exc)]}}, status=409)
         crud_config.on_form_valid(request, form, obj, is_create=False)
         log_write(request.user, obj, CHANGE, "REST API")
         expand_fields = _resolve_expand_fields(request, crud_config)
         fields = crud_config._get_detail_fields() or crud_config.fields
         return JsonResponse(
-            _with_ignored(_serialize(obj, fields, crud_config.api_extra_fields, expand_fields), raw, form)
+            _with_ignored(
+                _shown(crud_config, request, _serialize(obj, fields, crud_config.api_extra_fields, expand_fields)),
+                raw,
+                form,
+            )
         )
-    return JsonResponse({"errors": form.errors}, status=400)
+    # A form that found the row changed since the caller read it says so (409).
+    return JsonResponse({"errors": form.errors}, status=409 if getattr(form, "conflict", False) else 400)
 
 
 def _api_export(qs, crud_config, fmt):
@@ -1670,11 +1704,19 @@ def _make_api_bulk_update_view(crud_config):
                 form_class, merged, instance=obj, user=getattr(request, "user", None)
             )
             if form.is_valid():
-                obj = form.save()
+                from .exceptions import Conflict
+
+                try:
+                    obj = form.save()
+                except Conflict as exc:
+                    errors[str(pk)] = {exc.field: [str(exc)]}
+                    continue
                 crud_config.on_form_valid(request, form, obj, is_create=False)
                 log_write(request.user, obj, CHANGE, "REST API (bulk)")
                 fields = crud_config._get_detail_fields() or crud_config.fields
-                updated.append(_serialize(obj, fields, crud_config.api_extra_fields, expand_fields))
+                updated.append(
+                    _shown(crud_config, request, _serialize(obj, fields, crud_config.api_extra_fields, expand_fields))
+                )
             else:
                 errors[str(pk)] = {k: [str(e) for e in v] for k, v in form.errors.items()}
 
@@ -1855,6 +1897,12 @@ def api_auth_register(request: HttpRequest) -> JsonResponse:
     # Check uniqueness
     if User.objects.filter(username=username).exists():
         return JsonResponse({"errors": {"username": ["A user with that username already exists."]}}, status=400)
+    # The email too, whatever its case (accounts_user_email_ci_unique): a
+    # taken one is a validation error, not an IntegrityError 500 (eval 48 G2-5).
+    from apps.accounts.forms import EMAIL_TAKEN, email_taken
+
+    if email and email_taken(email):
+        return JsonResponse({"errors": {"email": [EMAIL_TAKEN]}}, status=400)
 
     # Validate password
     try:
@@ -1862,15 +1910,24 @@ def api_auth_register(request: HttpRequest) -> JsonResponse:
     except ValidationError as e:
         return JsonResponse({"errors": {"password": e.messages}}, status=400)
 
-    # Create user — always non-staff, non-superuser
-    new_user = User.objects.create_user(
-        username=username,
-        password=password,
-        email=email,
-        is_staff=False,
-        is_superuser=False,
-        is_active=True,
-    )
+    # Create user — always non-staff, non-superuser. A concurrent request can
+    # still take the username or email between the checks and the insert.
+    from django.db import IntegrityError, transaction
+
+    try:
+        with transaction.atomic():
+            new_user = User.objects.create_user(
+                username=username,
+                password=password,
+                email=email,
+                is_staff=False,
+                is_superuser=False,
+                is_active=True,
+            )
+    except IntegrityError:
+        return JsonResponse(
+            {"errors": {"__all__": ["A user with that username or email address already exists."]}}, status=400
+        )
 
     from datetime import timedelta
 

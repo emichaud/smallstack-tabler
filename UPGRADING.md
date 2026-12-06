@@ -8,6 +8,175 @@ listed, no downstream migration is required.
 
 ---
 
+## v0.35.0 — stored date filters count whole days
+
+**Who is affected:** a project with saved metrics, saved cards or dashboard cards whose filter
+compares a date column, or asks whether a text column is empty; goals built on those metrics.
+
+**What changed.** A date without a time now means that whole day on every comparison, `between`
+includes its high end on every date column, and "is empty" on a text column also counts `""`:
+
+| Stored filter | 0.34.1 | Now |
+|---|---|---|
+| `between 2026-01-01 and 2026-01-31` (date or datetime column) | stopped before the 31st | includes the 31st |
+| `between …T00:00 and 2026-01-31T00:00` (a time at the high end) | stopped before that instant | includes it |
+| `= 2026-01-31` on a datetime column | only midnight | the whole day |
+| `!= 2026-01-31` on a datetime column | excluded only midnight | excludes the whole day |
+| `> 2026-01-31` on a datetime column | after midnight | from Feb 1 |
+| `<= 2026-01-31` on a datetime column | up to midnight | through the end of the 31st |
+| `<col>__lte=2026-01-31` / `__gt=` (flat) | as `<=` / `>` above | as `<=` / `>` above |
+| `is empty` / `is not empty` on a text column | NULL only | NULL or `""` |
+
+`>=` and `<` with a date, and any comparison with a time other than `between`'s high end, are
+unchanged. "Today", relative days (`today-30d`), day boundaries, a trend chart's days and weeks,
+and the period a goal-list capture files under are now worked out in the site's `TIME_ZONE` for
+every reader; a browser session used the viewer's profile zone.
+
+**Values the new rules refuse.** A stored value is now proven against its column when the filter is
+saved and when it is read. These saved on 0.34.1 and are refused now:
+
+| Stored filter | 0.34.1 | Now |
+|---|---|---|
+| `between` with its ends reversed on a number or date (`between 2026-01-31 and 2026-01-01`) | counted 0 | refused: "swap them" |
+| a time of day that isn't `H:MM` / `HH:MM` / `HH:MM:SS` (`= 18`, `9am`) | counted 0 | refused |
+| a value its column can't hold: a malformed UUID, a duration that doesn't parse, `1.5` on an integer, a related-row key that isn't one | a 500, or compared loosely | refused |
+| a flat bare date that didn't parse (`?due_on=soon`) | every row | a 400 |
+
+What you see: on the page the card shows only *This metric's filter no longer applies to its
+dataset*, never a number. The reason is in `problems`: per card in `dashboard_snapshot` (MCP) and
+`GET …/boards/<slug>/values/` (REST), in `metric_value` / `metric_preview`, and on each
+`can't be applied: <reason>` line of `dashboards_filter_changes` (`can't be evaluated: <reason>` when
+counting it fails). A **metric** with such a filter can't be saved at all, a rename included,
+until its filter is fixed. A **card** (a dashboard's own card or a saved card) can still be moved,
+resized, renamed or retitled; changing its filter is refused until the new filter is valid.
+
+**Migration.**
+
+1. After merging (no migrations), run:
+   ```bash
+   uv run python manage.py dashboards_filter_changes
+   ```
+   It prints each saved metric, saved card and dashboard card whose filter counts differently,
+   with the rows before and after, and changes nothing (`--all` lists the unchanged too):
+   ```
+   metric jan_orders (orders): Placed between 2026-01-01 and 2026-01-31: 41 → 44 rows
+   metric far_future (orders): Placed ≤ 9999-12-31 23:59: an error (OverflowError: …) → 20 rows
+   ```
+   A line that starts `an error (…)` is a filter 0.34.1 couldn't count (its card showed an error)
+   that counts now: a change, like the others.
+2. For each changed count, decide which is meant. The new count is usually what the filter said; to keep the
+   old one, write the time: `between 2026-01-01 and 2026-01-30` (or `< 2026-01-31`),
+   `= 2026-01-31T00:00`, `> 2026-01-31T00:00`, `<= 2026-01-31T00:00`.
+3. Fix each `can't be applied` line: swap a reversed `between`, write a time as `18:00`, correct the
+   value. Fix saved cards and metrics first (each on its own page, or `update_component` /
+   `update_metric`), then the cards a dashboard holds itself (`dashboard_update_card` or the card's
+   Edit), one at a time: a dashboard with several such cards stays editable, its other cards, its
+   name and its layout included, and `dashboard_snapshot` lists each card's `problems`. Run the
+   command again until it lists no `can't be applied` or `can't be evaluated` line. The changed-count
+   lines stay: the command compares with what 0.34.1 counted, so they're listed for as long as the
+   filter keeps its new meaning, and they are the ones you decided to keep in step 2.
+4. Goal lists judge these metrics, so a goal may move between on target and missed. Captures
+   already taken keep their values.
+5. `manage.py check` may list `datasets.W002` / `W003` for a `@dataset` column's declared type
+   (see the CHANGELOG).
+6. **`SMALLSTACK_API_SESSION_CSRF`** (the 0.33.0 escape hatch) is still honoured in this release
+   and goes in 0.36.0; it was due in 0.35.0. If you set it to `False`, fix the callers the log
+   names now.
+
+---
+
+## v0.34.0 — directory sign-in, View as, one gate per model, superuser-only backups
+
+**Who is affected:** every project (four migrations); projects with directory sign-in; projects whose
+staff use Backups or Explorer; projects with access checks in `view_mixins` or mixins that override
+`dispatch` / `get_test_func`.
+
+**Migration.**
+
+1. `make migrate`. `accounts.0004` adds a case-insensitive unique constraint on `User.email`. If two
+   accounts share an address that differs only in case, the migration stops **before changing
+   any account** (other apps' additive migrations earlier in the same run may already have applied) and lists them (`#<id> <username> <email>`). Decide which keeps the address, clear or
+   change the others (`User.objects.filter(pk=<id>).update(email=None)` or the User Manager), and run
+   `migrate` again. The other three add access event kinds and a nullable `RequestLog.viewed_as`.
+2. **Middleware.** Add View as, and the trusted proxy if you sign in behind one, in this order:
+   ```python
+   MIDDLEWARE = [
+       ...,
+       "django.contrib.auth.middleware.AuthenticationMiddleware",
+       "apps.access.providers.proxy.TrustedProxyMiddleware",  # only behind a sign-in proxy
+       "apps.access.view_as.ViewAsMiddleware",
+       ...,
+       "apps.activity.middleware.ActivityMiddleware",
+       "apps.access.view_as.ViewAsReadOnlyMiddleware",
+       ...,
+   ]
+   ```
+   Run `manage.py check` and fix any `access.W101` / `W102` / `W103` (View as order, or missing:
+   until both are installed, View as is refused) or `W010` / `W011` (proxy). To turn View as off:
+   `SMALLSTACK_VIEW_AS_ENABLED=False`. With your own root URLconf, also add
+   `handler403 = "apps.smallstack.error_views.permission_denied"` so the 403 page shows the refusal
+   (a project's own `403.html` gets `refusal`, blank unless SmallStack refused on purpose).
+3. **Email linking is off.** If directory sign-in relied on finding pre-SSO accounts by email, link
+   them on purpose (recommended):
+   ```python
+   from apps.access.directory import link_identity
+   link_identity(user, "entra", oid)   # once per person; idempotent
+   ```
+   or set `SMALLSTACK_DIRECTORY_LINK_BY_EMAIL=True`, knowing it now matches only accounts that are
+   active, not staff or superuser, have **no usable password** and no directory identity.
+4. **Behind a sign-in proxy** (Azure Easy Auth, oauth2-proxy, Pomerium, Authelia, Cloudflare
+   Access): replace your own header middleware with `TrustedProxyMiddleware` and a reader:
+   ```python
+   SMALLSTACK_DIRECTORY_PRINCIPAL_READER = "apps.access.providers.easyauth.read_principal"   # Azure
+   # or "apps.access.providers.headers.read_principal" with SMALLSTACK_DIRECTORY_HEADER_* settings
+   ```
+   and `SMALLSTACK_DIRECTORY_PROXY_TRUSTED=True` **only** in the deployment the proxy fronts. A
+   malformed principal is a 403; Easy Auth principals from non-Entra providers are refused.
+5. **Role collisions.** `access.E001` names a directory role value two groups claim; until it's
+   fixed, a sign-in sending it is refused.
+6. **Backups:** staff who aren't superusers lose the Backups pages, downloads, and the backups
+   dataset and calendar. Give the job to a superuser, or run `manage.py backup_db` on the server.
+   Restoring a backup signs everyone out. With a `DatabaseCache`, run `createcachetable` first:
+   a scrub target missing from the file now fails the backup.
+7. **Explorer and related tabs** follow a model's CRUDView gate. A related tab also applies the
+   child view's login/staff mixins and its `get_detail_queryset` row scoping: a tab over a staff-only
+   child disappears for members (its URL 404s); if those rows belong to the parent row, add the
+   accessor to the parent's `related_tabs_follow_parent`. Staff who don't pass a model's
+   `required_permission` / `model_permissions` / `PermissionRequiredMixin` lose it in Explorer and
+   in related tabs. To keep Explorer wider on purpose: `explorer_wider_than_view = True` on its
+   ModelAdmin.
+8. **`view_mixins` access checks** (e.g. `{Action.DELETE: [ManagersOnlyMixin]}`) and mixins
+   overriding `dispatch` / `get_test_func` now raise `smallstack.W003` and are refused off the page.
+   For a per-action rule, override `has_model_permission(request, action)` on the CRUDView; for a
+   mixin that never refuses anyone, add `narrows_access = False`.
+9. Code matching refusal text: REST/MCP say "You don't have the permission XCRUDView requires
+   (perm, …)"; `sc` says "<user> lacks the permission XCRUDView requires (…)".
+10. **Downstream tests:** `apps.smallstack.isolation.DIRECTORY_DEFAULTS` pins
+    `SMALLSTACK_DIRECTORY_LINK_BY_EMAIL=False`; a test relying on email linking sets it to `True`
+    and uses an account without a usable password, or calls `link_identity`.
+11. Template libraries renamed: `access_tags` → `smallstack_access`, `access_approval_tags` →
+    `smallstack_access_approvals` (change the `{% load %}` line in any copied template). A project
+    tag library with the same name as one of SmallStack's now fails `manage.py check`
+    (`smallstack.E001`); rename yours.
+12. **A CRUDView whose mixin narrows access past staff** is refused on REST, MCP, search and
+    `sc --user` until it declares `required_permission = "<app>.<codename>"` (or overrides
+    `has_model_permission`). `manage.py check` lists each one as `smallstack.W003`.
+13. **Datasets over a gated model:** `manage.py check` may list `datasets.W001`. Add
+    `required_permission=` to the `@dataset` (usually the CRUDView's value), or
+    `wider_than_view=True` if it's meant to be readable more widely. Nothing is refused until you do.
+14. **Templates you override:** a project with its own `403.html`, `404.html` or
+    `smallstack/base.html` adds, inside `<body>`:
+    ```django
+    {% if request.view_as %}{% include "access/includes/view_as_bar.html" %}{% endif %}
+    ```
+15. **`pyproject.toml`** gains a `[dependency-groups]` table with the same list as the `dev`
+    extra, so a plain `uv sync` keeps ruff and mypy. Take it when you merge, add any dev tool of
+    your own to both lists, then `uv lock`.
+16. **`SMALLSTACK_API_SESSION_CSRF`** (the 0.33.0 escape hatch) is still honoured in this release
+    and goes in 0.35.0. If you set it to `False`, fix the callers the log names now.
+
+---
+
 ## v0.33.0 — access reviews, the evidence pack, directory-managed groups
 
 **Who is affected:** projects that set `SMALLSTACK_PRIVATE_MEDIA_PREFIXES` themselves, projects that
@@ -36,7 +205,7 @@ SmallStack ships a sixth group, *Access attester*.
    own CSRF check, such as the dashboard picture upload, still refuses), and
    `manage.py check` warns `smallstack.W002`. Grep the log for "allowed because
    SMALLSTACK_API_SESSION_CSRF=False", fix those callers, then remove the setting. The switch is
-   removed in 0.34.0.
+   removed in 0.35.0 (it was due in 0.34.0 and was kept one more release).
 5. Tests that build a session write with `RequestFactory` and call an API view directly set
    `request._dont_enforce_csrf_checks = True`, as Django's test `Client` does.
 6. Staff without `accounts.view_user` no longer see the *Users* card on `/smallstack/` (it shows

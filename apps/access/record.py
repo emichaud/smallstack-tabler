@@ -2,7 +2,8 @@
 
 1. An :class:`~apps.access.models.AccessEvent` row: the durable, typed
    evidence the Access pages, the CSV export and the review list read.
-2. A log line under ``apps.access`` (WARNING for a grant, INFO otherwise),
+2. A log line under ``apps.access`` (WARNING for a grant, INFO otherwise; a
+   declared group receiving its own permissions at ``migrate`` is INFO),
    carrying the request id, so it reaches ``/smallstack/logs/`` and the
    production JSON logs beside everything else that happened in the request.
 3. A ``LogEntry`` on the affected account when a person made the change, so
@@ -79,8 +80,13 @@ def record(
         return None
 
     message = _message(event)
+    # A grant is WARNING so it reaches the log viewer at its baseline. The
+    # migrate sync giving a declared group the permissions its code declares
+    # is the code itself, reviewable in the repository: INFO, or a fresh
+    # install's viewer opens on a page of warnings about its own setup.
+    expected = event.source == "migrate" and event.actor is None
     logger.log(
-        logging.WARNING if event.is_grant else logging.INFO,
+        logging.WARNING if event.is_grant and not expected else logging.INFO,
         "access: %s",
         message,
         extra={
@@ -135,6 +141,24 @@ def _message(event: AccessEvent) -> str:
             return f"{who} made group {group!r} local again (was directory role {event.detail.get('from', '')!r})"
         staff = " (members made staff)" if event.detail.get("staff") else ""
         return f"{who} made group {group!r} directory-managed with role {to!r}{staff}"
+    if kind in (AccessEvent.Kind.IDENTITY_LINKED, AccessEvent.Kind.IDENTITY_UNLINKED):
+        d = event.detail
+        identity = f"directory:{d.get('provider', '')} subject {d.get('subject', '')!r}"
+        if kind == AccessEvent.Kind.IDENTITY_UNLINKED:
+            return f"{who} unlinked {subject} from {identity}"
+        how = {"email": " (matched by email)", "project": " (linked by the project)"}.get(str(d.get("how", "")), "")
+        if d.get("how") == "email" and d.get("email"):
+            how = f" (matched by email {d['email']})"
+        return f"{who} linked {subject} to {identity}{how}"
+    if kind == AccessEvent.Kind.VIEW_AS_STARTED:
+        minutes = event.detail.get("minutes", "?")
+        return f"{who} started viewing the site as {subject}, read-only, for up to {minutes} minutes"
+    if kind == AccessEvent.Kind.VIEW_AS_ENDED:
+        seconds = int(event.detail.get("seconds") or 0)
+        why = str(event.detail.get("reason", "ended"))
+        if seconds:
+            why += f", after {seconds // 60}m {seconds % 60}s"
+        return f"{who} stopped viewing the site as {subject} ({why})"
     if kind == AccessEvent.Kind.REVIEW_SIGNED:
         d = event.detail
         return (

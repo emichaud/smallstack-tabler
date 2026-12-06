@@ -41,8 +41,16 @@ different things: support may reassign tickets but not issue refunds, or an
 editor publishes posts but doesn't manage users. Then:
 
 1. Check the permission in code (`has_perm("tickets.refund_ticket")`, or
-   `model_permissions = True` on the CRUDView), so the gate is in the code and
-   not in a template `if`.
+   `model_permissions = True` / `required_permission = "app.codename"` on the
+   CRUDView), so the gate is in the code and not in a template `if`. On a
+   CRUDView, put it in `required_permission`, not only in a mixin's
+   `test_func`: REST, MCP and search don't run mixins (see *Required
+   permission* in `crud-views.md`). That one gate is what every surface over
+   the model asks: its pages, REST, MCP, search, `sc --user`, another view's
+   related tab and Explorer. A rule for one action only (a mixin in
+   `view_mixins`) goes in an override of `has_model_permission(request,
+   action)`; until then the off-page surfaces refuse the view
+   (`smallstack.W003`).
 2. Declare **one group per job**, named for the job ("Support agent",
    "Blog editor"), in the app's `groups.py`, holding only what that job needs.
    Set `staff=True` when its members work in the staff area.
@@ -79,6 +87,10 @@ access away from people who got used to it isn't.
 class TicketCRUDView(CRUDView):
     model_permissions = True
 
+# A CRUDView gated on one permission of your own, on every surface
+class RefundCRUDView(CRUDView):
+    required_permission = "tickets.refund_ticket"
+
 # A plain view
 from django.contrib.auth.decorators import permission_required
 @permission_required("tickets.change_ticket", raise_exception=True)
@@ -99,6 +111,37 @@ Prefer a named permission for an action (`approvals.decide`) over a flag
 check (`is_staff`): a flag says who someone is, a permission says what they
 may do, and only the second can be reviewed, granted to a group and mapped
 from a directory.
+
+### A permission for named people only (superusers excluded)
+
+`has_perm` is always true for a superuser (and Django's own
+`get_group_permissions()` returns every permission for one), so a permission
+meant for a named list (who sees the org chart, a private page, a salary
+column) can't leave the administrators out. `group_has_perm` asks only the
+account's groups:
+
+```python
+from apps.access.permissions import group_has_perm
+
+class OrgChartCRUDView(CRUDView):
+    required_permission = staticmethod(lambda request: group_has_perm(request.user, "hr.view_org_chart"))
+
+if group_has_perm(request.user, "hr.view_org_chart"): ...
+```
+
+```django
+{% load smallstack_access %}
+{% if request.user|group_has_perm:"hr.view_org_chart" %}…{% endif %}
+```
+
+The superuser flag and permissions granted directly on the account don't
+count (group membership is the named list, and the one the access review
+attests); an inactive account holds nothing; the groups are read once per
+user object. A superuser who should see it joins the group like anyone else.
+A superuser using **View as** on a member sees what the member sees, this
+content included; the view is recorded (see *View as* below, and
+`SMALLSTACK_VIEW_AS_ENABLED`).
+Use it only for this: everywhere else `has_perm` is the check.
 
 ## Declare a group
 
@@ -169,7 +212,8 @@ Each event goes to three places:
   permission, source (`web:/path/`, `shell`, `migrate`, `directory:entra`),
   the request id, and names as text so the row outlives a deleted user.
 - **The log**, under `apps.access.record`: WARNING for a grant (so it reaches
-  `/smallstack/logs/` at its default level), INFO for a removal, with the
+  `/smallstack/logs/` at its default level), INFO for a removal and for the
+  `migrate` sync giving a declared group its declared permissions, with the
   request id and the fields as structured extras.
 - **The account's History** (`LogEntry`), when a person made the change.
 
@@ -197,7 +241,7 @@ with acting_as(None, "directory:entra"):
 | **Users** | Each account's role, groups, direct permissions, live tokens, last sign-in, joined. Filter pills with counts (Active / Staff / Deactivated / All), search, every column sortable (`?ordering=`, `-` reverses; never-signed-in last), rows per page — all links and GET, the state in the address, the card swapping over htmx |
 | **User** | Everything the account can do and **why** (`via group:X`, `via direct`, `via superuser`); a **Check a permission** box that answers as `has_perm` does, with the reason; groups with when and by whom; tokens; the account's events |
 | **Groups** / **Group** | Create a group (*New group* opens a dialog; a refusal shows in it, success lands on the group's page); members (with who added them) and permissions by app, each added and removed several at a time with a filterable picker (the cards swap in place over htmx); *Membership*: local or directory-managed (role key, *Make local*); rename, delete, drift from the declaration, the group's events. Nothing here needs Django admin |
-| **Changes** | Every event: search by account, group or permission; a pill per family (grants, removals, accounts, groups, tokens & sessions, reviews — `?kind=`, a single kind still works), every column sortable (`?ordering=`), rows per page, CSV export of what's filtered. The same `kind`/`ordering` values work on `GET /smallstack/api/access/events/` |
+| **Changes** | Every event: search by account, group or permission; a pill per family (grants, removals, accounts, groups, tokens & sessions, reviews, viewed as — `?kind=`, a single kind still works), every column sortable (`?ordering=`), rows per page, CSV export of what's filtered. The same `kind`/`ordering` values work on `GET /smallstack/api/access/events/` |
 | **Reviews** / **Review** | Periodic access reviews: open one, decide each account, sign; CSV / JSON / print view (see *Access reviews* below) |
 | **Evidence** | The one-touch audit pack for a period: nine sheets previewed one at a time, CSV / ZIP / JSON / print (see *The evidence pack* below) |
 
@@ -292,6 +336,94 @@ superuser. A wider non-superuser account's staff and active flags stay
 editable with `change_user`, as on the User Manager. Explorer asks a
 ModelAdmin's per-object `has_change_permission(request, obj)` and
 `has_delete_permission(request, obj)` when it declares them.
+
+### View as (read-only)
+
+A superuser can browse the site as another account sees it
+(`apps/access/view_as.py`): **View as** on the Access user page and the User
+Manager page posts to `access:view_as`, which stores the view in the admin's
+session, records `view_as_started`, and lands on `LOGIN_REDIRECT_URL`.
+
+Settings: `SMALLSTACK_VIEW_AS_ENABLED` (default `True`; off hides the button,
+refuses a start and ends a view in progress at its next request) and
+`SMALLSTACK_VIEW_AS_MAX_MINUTES` (default `30`). Two middlewares carry it, and
+their order matters:
+
+```python
+MIDDLEWARE = [
+    ...,
+    "django.contrib.auth.middleware.AuthenticationMiddleware",
+    "apps.access.providers.proxy.TrustedProxyMiddleware",  # if used: BEFORE ViewAsMiddleware
+    "apps.access.view_as.ViewAsMiddleware",
+    "apps.access.context.ActorMiddleware",
+    ...,
+    "apps.activity.middleware.ActivityMiddleware",
+    "apps.access.view_as.ViewAsReadOnlyMiddleware",
+    ...,
+]
+```
+
+- `ViewAsMiddleware`, after `AuthenticationMiddleware` **and after every other
+  middleware that sets `request.user`** (`TrustedProxyMiddleware`, or your own
+  proxy-header sign-in): one placed after it overwrites the viewed account with
+  the admin while the bar still says "viewing as". It puts the viewed account
+  on `request.user`, the admin on `request.real_user`, and the view on
+  `request.view_as`. It re-checks on **every** request (`view_as.refusal`:
+  View as is on and both middleware are installed, the admin is an active superuser, the account is active,
+  isn't a superuser and isn't the admin; the time box hasn't run out) and ends
+  the view when any of these fails.
+- `ViewAsReadOnlyMiddleware`, after `ActivityMiddleware`: refuses any method
+  but GET/HEAD/OPTIONS (a message and back to the referring page; a bare 403
+  to htmx, JSON to an API call) and runs everything else inside a transaction
+  that always rolls back, so a page that writes as it renders writes nothing.
+  It also adds the bar to every `text/html` response that lacks it.
+
+`manage.py check` warns when the order is wrong: `access.W101`
+(`ViewAsMiddleware` before `AuthenticationMiddleware` or `TrustedProxyMiddleware`,
+after `ActorMiddleware`, or missing) and `access.W102`
+(`ViewAsReadOnlyMiddleware` missing, or before `ActivityMiddleware`), and
+`access.W103` when `SMALLSTACK_VIEW_AS_ENABLED` is on but neither middleware
+is installed (a project whose own `MIDDLEWARE` list predates View as). With
+either middleware missing, `view_as.refusal` refuses every start with the
+reason (nothing is recorded) and the button is hidden.
+
+**How a view ends.** `access:view_as_exit` (POST) ends it and returns to the
+page it started from. Only a real sign-out ends it otherwise: the POST to
+`logout`, or any code that calls `django.contrib.auth.logout` (the
+`user_logged_out` receiver). A GET to a logout URL is an ordinary read and
+ends nothing. A view is otherwise ended when a request notices it has expired
+or is no longer allowed. An expired view's `view_as_ended` is dated at its
+expiry, with the duration capped at the time box; a view whose session died
+first (expired, cleared, the browser gone) is closed when the admin next
+signs in or starts another view.
+
+Attribution stays with the admin: `current_actor()` reads `request.real_user`
+first, the request log records it on `RequestLog.user` and the viewed account
+on `RequestLog.viewed_as`, and `view_as_ended` carries the reason (`exited`,
+`expired`, `signed out`, `no longer allowed`, `account deleted`), the
+duration, and the `view` id its `view_as_started` carries. Both events are the
+*Viewed as* family under **Changes**. `{% if request.view_as %}` is true for
+the whole view; the bar (`access/includes/view_as_bar.html`) is in
+`smallstack/base.html`, `403.html` and `404.html`, and the read-only middleware
+adds it to any other HTML page (Django admin, Swagger, the blog, the status
+page, error pages).
+
+**Tokens never see a view.** A request with `Authorization: Bearer` is never in
+the view, even when the browser also sends the admin's session cookie (Swagger's
+Authorize, a same-origin script): it acts as the token's owner, with the
+owner's rights, and isn't read-only.
+
+**It shows group-only content.** The view is the account's view, so a page
+gated on `group_has_perm` (named people only, superusers excluded) opens for
+the admin while viewing as a member. That is by design, and it is recorded:
+`view_as_started` names the admin and the account. A project where no one may
+ever see such content but its named members sets
+`SMALLSTACK_VIEW_AS_ENABLED=False`.
+
+A page that **must** write on GET to work (rare, and worth avoiding anyway)
+renders as if it had, then the write is undone. Code that needs the
+person in front of the screen rather than the account being viewed reads
+`getattr(request, "real_user", request.user)`.
 
 ### Findings (least privilege)
 
@@ -671,9 +803,12 @@ key that fits every provider), unique across groups, stored on
   changes nothing** and logs; `[]` strips, because the directory said so.
 - **The account is keyed by the provider's subject**, not the email:
   `DirectoryIdentity(provider, subject)` → user, created on first sight (no
-  usable password, not staff). An existing account with the same email is
-  linked once (`SMALLSTACK_DIRECTORY_LINK_BY_EMAIL`, default on) and the
-  subject is pinned from then on, so a reissued mailbox can't take it over.
+  usable password, not staff). Attach an existing account on purpose with
+  `link_identity`; linking by email (`SMALLSTACK_DIRECTORY_LINK_BY_EMAIL`) is
+  off by default, and when on picks only a pre-provisioned account (active,
+  not staff or superuser, no usable password, no identity yet), since a
+  profile email is self-set and unverified. Either way the subject is pinned
+  from then on, so a reissued mailbox can't take it over.
   `last_roles` and `last_seen_at` are kept on the identity for the review.
 - **Local changes are refused** on every surface (`services.directory_refusal`
   inside `set_membership`: the pages hide the forms, REST/CLI/approvals return
@@ -682,8 +817,12 @@ key that fits every provider), unique across groups, stored on
   delete it). A change made by code in a shell is recorded and shown as a
   finding. `SMALLSTACK_DIRECTORY_LOCAL_OVERRIDE = True` lifts it; the
   next sign-in sets membership back regardless.
+- **`accepts=["Old.Value"]`** on `register_group` / `map_directory_role`:
+  other values the directory may send for that group (a renamed app role),
+  read as its `directory_role`; the manifest lists only the role itself.
 - **`SMALLSTACK_DIRECTORY_ROLE_MAP = {"sent-value": "Declared.Role"}`**
   translates a provider whose values can't be the key (a Google group email).
+  It applies to every declaration; for one group's alias use `accepts=`.
 - **Findings**: a directory-managed group changed locally (warning); superuser
   granted from a directory source (danger); role values no group carries
   (warning); declared groups still local while the directory is in use (info);

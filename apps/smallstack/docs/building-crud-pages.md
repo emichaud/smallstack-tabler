@@ -137,7 +137,9 @@ Before writing any templates, CRUDView's generic templates handle:
 Who may use the pages is up to `mixins` (logged in by default, `[StaffRequiredMixin]` for staff) and
 the per-row hooks (`can_update`, `can_delete`, `check_object_permission`). Set `model_permissions = True`
 and every surface also checks Django's model permissions (`view`, `add`, `change`, `delete`), the ones
-you grant with groups for Django admin.
+you grant with groups for Django admin. A view that needs one permission of its own sets
+`required_permission = "app.codename"`; put the rule there rather than only in a mixin, because the
+REST, MCP and search surfaces don't run mixins (a view whose mixin they can't evaluate is refused there).
 
 This is enough for many internal tools. You only need custom templates when you want the title bar pattern, stat cards, search, or other enhancements.
 
@@ -460,6 +462,7 @@ The User Manager demonstrates this — its edit form has three tabs (Account, Pr
 | `related_tabs` | `list\|None\|False` | `None` | Related object tabs on detail page. `None`=auto-discover, list=explicit, `False`=disabled |
 | `related_tabs_exclude` | list | `[]` | Accessor names to exclude from auto-discovery |
 | `related_tabs_paginate_by` | int | `10` | Rows per tab in related object tabs |
+| `related_tabs_follow_parent` | list | `[]` | Tabs whose rows belong to the parent row (a token's request log): the related view's sign-in / staff check is left to the parent's page. Other tabs follow the related view's whole gate and row scoping |
 | `enable_api` | bool | `False` | Generate REST API endpoints |
 | `enable_mcp` | bool | `False` | Register MCP tools (`list_X`, `get_X`, `create_X`, …) — see `docs/skills/mcp/build-mcp-solution.md` |
 | `enable_search` | bool | `False` | Keyword search + `search_X` MCP tool — see `docs/skills/search.md` |

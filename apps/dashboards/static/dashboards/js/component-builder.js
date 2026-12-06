@@ -177,11 +177,15 @@
                 o.hidden = hide;
                 o.disabled = hide;
             });
+            // A group with nothing left in it (Personal, on a shared card) goes too.
+            Array.prototype.forEach.call(metricSel.querySelectorAll("optgroup"), function (g) {
+                g.hidden = !Array.prototype.some.call(g.children, function (o) { return !o.hidden; });
+            });
             if (metricSel.selectedOptions[0] && metricSel.selectedOptions[0].disabled) metricSel.value = "";
         }
 
         // -- the dataset branch: the filter editor, the roll-up, the period column --
-        var treeEditor = null;
+        var treeEditor = null, carryTree = false;
         var schemas = {};        // dataset key → schema(), once loaded
         var schemaSeq = 0;
         function schemaFor(key, done) {
@@ -218,7 +222,9 @@
             var dates = ((schema && schema.filters) || []).filter(function (f) { return f.column_type === "date" || f.column_type === "datetime"; })
                 .map(function (f) { return [f.name, f.label || f.name]; });
             fillSelect(periodFieldSel, dates, periodFieldInput.value, "— none: the card ignores the period —");
-            if (treeEditor) treeEditor.setSchema(schema);
+            // Another dataset picked: its conditions carry over where it has the columns.
+            if (treeEditor) treeEditor.setSchema(schema, { carry: carryTree });
+            carryTree = false;
             syncMeasure();
         }
         function loadDataset(done) {
@@ -291,6 +297,8 @@
             var def = m.definition;
             if (!def) return;
             datasetSel.value = def.dataset;
+            fillStartMetrics();
+            if (startSel) { startSel.value = m.key; startBtn.disabled = !startSel.value; }
             treeInput.value = JSON.stringify(def.filter_tree || {});
             aggSel.value = def.agg || "count";
             measureInput.value = def.measure || "";
@@ -308,6 +316,41 @@
         }
         var startSel = document.getElementById("cb-start-metric");
         var startBtn = document.getElementById("cb-start-copy");
+        var startHelp = document.getElementById("cb-start-help");
+        // The metrics to start from: with a dataset picked, only the ones over it
+        // (their filters name its columns); with none, every one, under its
+        // dataset's name, and copying one picks that dataset.
+        function fillStartMetrics() {
+            if (!startSel) return;
+            var key = datasetSel.value;
+            var usable = data.metrics.filter(function (m) { return m.definition && (!key || m.dataset === key); });
+            var groups = [];
+            if (key) {
+                groups.push(["Personal", usable.filter(function (m) { return !m.shared; })]);
+                groups.push(["Shared", usable.filter(function (m) { return m.shared; })]);
+            } else {
+                var byDataset = {};
+                usable.forEach(function (m) { (byDataset[m.dataset] = byDataset[m.dataset] || []).push(m); });
+                var label = function (k) { return datasets[k] ? datasets[k].label : k; };
+                Object.keys(byDataset).sort(function (a, b) { return label(a).toLowerCase() < label(b).toLowerCase() ? -1 : 1; })
+                    .forEach(function (k) { groups.push([label(k), byDataset[k]]); });
+            }
+            startSel.textContent = "";
+            startSel.appendChild(el("option", { value: "" }, usable.length ? "Choose a metric…" : "No saved metrics over this dataset"));
+            groups.forEach(function (g) {
+                if (!g[1].length) return;
+                var og = el("optgroup", { label: g[0] });
+                g[1].forEach(function (m) { og.appendChild(el("option", { value: m.key }, m.name + (key || m.shared ? "" : " (personal)"))); });
+                startSel.appendChild(og);
+            });
+            startSel.disabled = !usable.length;
+            startBtn.disabled = true;
+            if (startHelp) {
+                startHelp.textContent = key
+                    ? "Copies its filter and roll-up into this card, to change from there."
+                    : "Copies its dataset, filter and roll-up into this card, to change from there.";
+            }
+        }
         if (startSel && startBtn) {
             startSel.addEventListener("change", function () { startBtn.disabled = !startSel.value; });
             startBtn.addEventListener("click", function () {
@@ -543,16 +586,24 @@
                     var fill = function (pairs) {
                         input.textContent = "";
                         if (!spec.required || spec.type !== "choice") input.appendChild(el("option", { value: "" }, spec.type === "choice" ? "—" : "Choose…"));
+                        // A third item is a heading to list the choice under
+                        // (the widgets: this app's, then SmallStack's).
+                        var headings = {};
                         pairs.forEach(function (c) {
                             var pair = Array.isArray(c) ? c : [c, c];
                             var o = el("option", { value: pair[0] }, pair[1]);
                             if (String(pair[0]) === String(value == null ? "" : value)) o.selected = true;
-                            input.appendChild(o);
+                            if (pair[2]) {
+                                if (!headings[pair[2]]) input.appendChild(headings[pair[2]] = el("optgroup", { label: pair[2] }));
+                                headings[pair[2]].appendChild(o);
+                            } else {
+                                input.appendChild(o);
+                            }
                         });
                         if (input.value && options[spec.name] == null) { options[spec.name] = input.value; writeOptions(); }
                     };
                     if (spec.type === "choice") fill(spec.choices || []);
-                    else if (spec.type === "widget") fill((data.widgets || []).map(function (w) { return [w.key, w.title]; }));
+                    else if (spec.type === "widget") fill((data.widgets || []).map(function (w) { return [w.key, w.title, w.group]; }));
                     else columnsFor(function (cols) { fill(cols); schedulePreview(); });
                 } else if (spec.type === "boolean") {
                     input = el("input", { id: id, type: "checkbox" });
@@ -602,11 +653,26 @@
         // -- Linked cards: a click here narrows another card, or this one listens --
         // options.publish = "<channel>"; options.listen = {channel, map?: {their: mine}}.
         // Checked on save (components.link_problems); the page's bus is cards.js.
+        // Folded away until it's used: most cards never link. A card with a link
+        // set opens on it, and the summary line says what's set either way.
         var CHANNEL_HELP = "A name both cards use: lower-case letters, digits, - or _.";
+        var linksOpen = null;   // the person's own open/closed, kept across redraws
+        function linksSummary() {
+            var parts = [];
+            if (options.publish) parts.push("sends clicks to " + options.publish);
+            if (options.listen && options.listen.channel) parts.push("listens to " + options.listen.channel);
+            return parts.length ? parts.join(", ") : "off";
+        }
         function renderLinks(t) {
             if (!t || !(t.needs_metric || t.publishes)) return;
-            var box = el("div", { class: "cb-opt--wide cb-links-block" });
-            box.appendChild(el("span", { class: "cb-opt-label" }, "Linked cards (optional)"));
+            var box = el("details", { class: "cb-opt--wide cb-links-block" });
+            var state = el("span", { class: "cb-links-state" }, linksSummary());
+            var summary = el("summary", { class: "cb-opt-label" }, "Linked cards ");
+            summary.appendChild(state);
+            box.appendChild(summary);
+            box.open = linksOpen == null ? linksSummary() !== "off" : linksOpen;
+            box.addEventListener("toggle", function () { linksOpen = box.open; });
+            var writeLinks = function () { writeOptions(); state.textContent = linksSummary(); };
             var row = el("div", { class: "cb-links-grid" });
             var field = function (labelText, input, help) {
                 var f = el("div", { class: "mb-field" });
@@ -624,7 +690,7 @@
                     var v = clean(pub.value);
                     pub.value = v;
                     if (v) options.publish = v; else delete options.publish;
-                    writeOptions();
+                    writeLinks();
                 });
                 field("Send clicks to", pub, t.needs_metric
                     ? "A click on a group, bar or bucket narrows the cards listening here, instead of opening its rows."
@@ -642,11 +708,11 @@
             var sync = function () {
                 var ch = clean(lis.value);
                 lis.value = ch;
-                if (!ch) { delete options.listen; writeOptions(); return; }
+                if (!ch) { delete options.listen; writeLinks(); return; }
                 var next = { channel: ch };
                 if (from.value.trim() && to.value) { next.map = {}; next.map[from.value.trim()] = to.value; }
                 options.listen = next;
-                writeOptions();
+                writeLinks();
             };
             [lis, from, to].forEach(function (x) { x.addEventListener("change", sync); });
             field("Listen to", lis, CHANNEL_HELP + " This card shows only what the other card's click selects.");
@@ -900,7 +966,14 @@
         var drillPreview = document.getElementById("cbd-preview");
         var drillFoot = document.getElementById("cbd-foot");
         var drillSort = document.getElementById("cb-drill-sort");
-        var drillDir = document.getElementById("cb-drill-dir");
+        // The order switch: two radios ("-" newest/largest first, "" oldest/smallest first),
+        // read and set as one value; off while the rows keep the data's own order.
+        var dirRadios = Array.prototype.slice.call(document.querySelectorAll('input[name="cb_drill_dir"]'));
+        var drillDir = {
+            get value() { var r = dirRadios.filter(function (x) { return x.checked; })[0]; return r ? r.value : "-"; },
+            set value(v) { dirRadios.forEach(function (x) { x.checked = x.value === v; }); },
+            set disabled(off) { dirRadios.forEach(function (x) { x.disabled = off; }); },
+        };
         var drillLimit = document.getElementById("cb-drill-limit");
         var drillAll = document.getElementById("cbd-all");
         var drillNone = document.getElementById("cbd-none");
@@ -1150,7 +1223,7 @@
             writeDrill(); loadRows();
         }
         drillSort.addEventListener("change", syncSort);
-        drillDir.addEventListener("change", syncSort);
+        dirRadios.forEach(function (x) { x.addEventListener("change", syncSort); });
         drillLimit.addEventListener("input", function () {
             var v = parseInt(drillLimit.value, 10);
             options.drilldown.limit = v >= 1 && v <= MAX_ROWS ? v : 0;
@@ -1419,10 +1492,13 @@
             else if (n === "visibility") { filterMetrics(); schedulePreview(); }
         });
         datasetSel.addEventListener("change", function () {
-            // Another table: its filter, roll-up column and period column no longer apply.
-            treeInput.value = "{}";
+            // Another table: its roll-up column and period column no longer apply;
+            // the conditions on columns it also has carry over (applySchema).
+            if (datasetSel.value) carryTree = true;
+            else treeInput.value = "{}";
             measureInput.value = "";
             periodFieldInput.value = "";
+            fillStartMetrics();
         });
         measureSel.addEventListener("change", function () { measureInput.value = measureSel.value; schedulePreview(); });
         periodFieldSel.addEventListener("change", function () { periodFieldInput.value = periodFieldSel.value; paintPalette(); schedulePreview(); });
@@ -1436,27 +1512,31 @@
                 input: treeInput,
                 onChange: schedulePreview,
                 placeholder: "Pick a dataset to start filtering. No filter means every row.",
+                guardSubmit: true,
             });
         }
-        // The palette's view: full for a new card, compact for one being edited,
-        // unless this person chose otherwise for that situation before (kept in
-        // localStorage per situation, so Full while choosing a design doesn't
-        // make every edit page long).
+        // The palette's view: compact on every edit (the design is chosen; a switch
+        // to Full is for this visit only), and on a new card full unless this
+        // person chose compact there before (kept in localStorage).
         var palette = document.getElementById("cb-palette");
         if (palette) {
-            var VIEW_KEY = "ss_cb_palette_view:" + (palette.getAttribute("data-palette-mode") || "new");
+            var editing = palette.getAttribute("data-palette-mode") === "edit";
+            var VIEW_KEY = "ss_cb_palette_view:new";
             var paletteView = function (view) {
                 palette.classList.toggle("cb-palette--mini", view === "mini");
                 var radio = document.getElementById("cb-palette-" + (view === "mini" ? "mini" : "full"));
                 if (radio) radio.checked = true;
             };
             var chosen = null;
-            try { chosen = window.localStorage.getItem(VIEW_KEY); } catch (e) { chosen = null; }
+            if (!editing) {
+                try { chosen = window.localStorage.getItem(VIEW_KEY); } catch (e) { chosen = null; }
+            }
             paletteView(chosen === "mini" || chosen === "full" ? chosen : palette.getAttribute("data-default-view"));
             form.querySelectorAll('input[name="cb_palette_view"]').forEach(function (r) {
                 r.addEventListener("change", function () {
                     if (!r.checked) return;
                     paletteView(r.value);
+                    if (editing) return;
                     try { window.localStorage.setItem(VIEW_KEY, r.value); } catch (e) { /* private mode: this visit only */ }
                 });
             });
@@ -1466,6 +1546,7 @@
         // it names one, else a dataset (the default for a new card).
         setSourceMode(metricSel.value && !datasetSel.value ? "metric" : "dataset");
         filterMetrics();
+        fillStartMetrics();
         onType();
     }
 

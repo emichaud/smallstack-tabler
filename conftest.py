@@ -23,6 +23,13 @@ rest of the session. Datasets link rows through that registry, so every later
 backups row lost its link and the calendar's point-events test failed on file
 order alone.
 
+And starts each of SmallStack's own tests from SmallStack's defaults
+(``_isolate_framework_tests``): a project's test database holds its own
+groups and directory roles, and a framework test creating a "Readers" group
+or declaring "Service.Admin" hit a unique constraint once the project had
+one. See ``apps/smallstack/isolation.py``; a project's own tests are left
+alone.
+
 Any FK on these models MUST be db_constraint=False: flush for
 transaction=True tests doesn't truncate unmanaged tables, and Postgres
 refuses to TRUNCATE a table (accounts_user) that a real FK references —
@@ -30,8 +37,63 @@ which failed every transaction=True teardown on Postgres and leaked rows
 into later tests. test_testonly_tables.py pins this.
 """
 
+import threading
+
 import pytest
+from django.core.servers.basehttp import ThreadedWSGIServer
 from django.db import connection
+from django.test.testcases import LiveServerThread, TransactionTestCase
+
+
+class _OneRequestAtATime(ThreadedWSGIServer):
+    """``live_server`` that runs one request's view at a time.
+
+    The test database is SQLite in memory, so Django hands every request thread
+    the test thread's own connection (``connections_override``). A page loading
+    its lazy cards sends several requests at once, and their queries then
+    interleave on that one connection: an ``UPDATE`` beside another thread's
+    unfinished ``SELECT`` is "database table is locked", and a request can read
+    the session row as missing and be sent to the login page. That made the
+    browser tests (``-m ui``) fail now and then, in setup and teardown alike.
+    Requests still arrive on their own threads (a browser's idle keep-alive
+    connection blocks nothing); only the application call is serialised. The
+    test's own database work waits for the page to go quiet (see
+    ``apps/smallstack/tests/browser_support.py``, ``Quiet``).
+    """
+
+    def set_app(self, application):  # noqa: ANN001, ANN201 — wsgiref's signature
+        def one_at_a_time(environ, start_response):  # noqa: ANN001, ANN202
+            with _LIVE_DB_LOCK:
+                return application(environ, start_response)
+
+        super().set_app(one_at_a_time)
+
+
+#: Held by a live-server request while its view runs, and by a transactional
+#: test's database setup and flush: a browser request still running when a test
+#: ends (a lazy card, a fetch the page fired as it closed) used to meet the flush
+#: on the shared connection ("database table is locked"), leaving rows behind for
+#: the next test's setup (a UNIQUE failure) — seen in the condition-builder
+#: browser module under `make ui-test -n 4`.
+_LIVE_DB_LOCK = threading.Lock()
+
+
+def _with_live_db_lock(name: str) -> None:
+    """Wrap TransactionTestCase.<name> (a classmethod or a method) in the lock."""
+    raw = TransactionTestCase.__dict__[name]
+    inner = raw.__func__ if isinstance(raw, classmethod) else raw
+
+    def locked(*args, **kwargs):  # noqa: ANN002, ANN003, ANN202
+        with _LIVE_DB_LOCK:
+            return inner(*args, **kwargs)
+
+    setattr(TransactionTestCase, name, classmethod(locked) if isinstance(raw, classmethod) else locked)
+
+
+# Before any live_server starts (pytest-django builds it from this class).
+LiveServerThread.server_class = _OneRequestAtATime
+_with_live_db_lock("_fixture_setup")
+_with_live_db_lock("_fixture_teardown")
 
 
 @pytest.fixture(scope="session")
@@ -82,3 +144,22 @@ def _restore_crud_registry(_crud_views_loaded):
     if CRUDView._registry != before:
         CRUDView._registry.clear()
         CRUDView._registry.update(before)
+
+
+@pytest.fixture(autouse=True)
+def _isolate_framework_tests(request, settings):
+    """Before each SmallStack test (not the project's own): the directory
+    settings as shipped, the project's groups renamed out of the way, no
+    directory roles. Rolled back with the test."""
+    from apps.smallstack.isolation import is_framework_test, isolate_from_downstream
+
+    if not is_framework_test(request.node.path, request.config.rootpath):
+        yield
+        return
+    uses_db = bool(request.node.get_closest_marker("django_db")) or bool(
+        {"db", "transactional_db"} & set(request.fixturenames)
+    )
+    if uses_db:
+        request.getfixturevalue("db")
+    isolate_from_downstream(settings, db=uses_db)
+    yield

@@ -1,0 +1,37 @@
+/* The bar pinned to the bottom of every page while a superuser views the site
+   as another account (apps.access.view_as). Loaded by the bar itself, so it
+   also styles the standalone error pages (errors.css carries the tokens).
+   The middleware adds it to pages outside the theme too (Django admin,
+   Swagger), so each token has a fallback. */
+.view-as-bar {
+    position: fixed;
+    left: 0;
+    right: 0;
+    bottom: 0;
+    z-index: 2000;
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: center;
+    gap: 0.5rem 1rem;
+    padding: 0.6rem 1rem calc(0.6rem + env(safe-area-inset-bottom, 0px));
+    background: color-mix(in srgb, var(--warning-fg, #9a6700) 16%, var(--card-bg, var(--body-bg, #fff)));
+    border-top: 2px solid var(--warning-fg, #9a6700);
+    color: var(--body-fg, #333);
+    font-size: 0.9rem;
+    line-height: 1.4;
+}
+.view-as-bar form { margin: 0; }
+.view-as-exit {
+    font: inherit;
+    font-weight: 600;
+    padding: 0.3rem 0.9rem;
+    border-radius: 6px;
+    border: 1px solid var(--warning-fg, #9a6700);
+    background: var(--warning-fg, #9a6700);
+    color: var(--card-bg, var(--body-bg, #fff));
+    cursor: pointer;
+}
+.view-as-exit:hover { filter: brightness(1.08); }
+.view-as-exit:focus-visible { outline: 2px solid var(--body-fg, #333); outline-offset: 2px; }
+body:has(.view-as-bar) { padding-bottom: 3.5rem; }

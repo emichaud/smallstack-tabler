@@ -1,7 +1,7 @@
 # Makefile for Django SmallStack
 # Run 'make help' to see available commands
 
-.PHONY: help run services migrate migrations superuser shell test coverage collectstatic docker-up docker-down lint lint-fix typecheck install-hooks clean deploy logs backup screenshot-auth optimize-images mcp-doctor mcp-test api-test skills-index
+.PHONY: help run services migrate migrations superuser shell test coverage collectstatic docker-up docker-down lint lint-fix typecheck install-hooks clean deploy logs backup screenshot-auth optimize-images mcp-doctor mcp-test api-test skills-index ui-test
 
 # Default port for development server
 PORT ?= 8007
@@ -15,8 +15,9 @@ help:
 	@echo "  make migrations   - Create new migrations"
 	@echo "  make superuser    - Create development superuser"
 	@echo "  make shell        - Open Django shell_plus"
-	@echo "  make test         - Run pytest with coverage summary"
-	@echo "  make coverage     - Run tests and open HTML coverage report"
+	@echo "  make test         - Run pytest on every core (PYTEST_WORKERS=0 for one process)"
+	@echo "  make ui-test      - Browser tests of the condition builder (Playwright, opt-in; see docs/skills/accessibility.md)"
+	@echo "  make coverage     - Run tests with coverage: summary + htmlcov/ report"
 	@echo "  make collectstatic - Collect static files"
 	@echo "  make docker-up    - Start Docker containers"
 	@echo "  make docker-down  - Stop Docker containers"
@@ -57,13 +58,24 @@ superuser:
 shell:
 	uv run python manage.py shell_plus
 
+# Tests run on every core (pytest-xdist). PYTEST_WORKERS=0 runs them in one
+# process, for a project whose own tests aren't safe to run in parallel.
+PYTEST_WORKERS ?= auto
+
 test:
 	uv sync --extra dev --quiet
-	uv run pytest
+	uv run pytest -n $(PYTEST_WORKERS)
+
+# The browser tests (marker `ui`): the condition builder's layout, colours,
+# focus and behaviour in headless Chromium against a live server. Opt-in, so
+# `make test` stays fast and needs no browser; Playwright comes from uv --with.
+# First time: uv run --with playwright playwright install chromium
+ui-test:
+	SMALLSTACK_UI_TESTS=1 uv run --with playwright pytest -m ui -n 4 $(ARGS)
 
 coverage:
 	uv sync --extra dev --quiet
-	uv run pytest --cov-report=html
+	uv run pytest -n $(PYTEST_WORKERS) --cov=apps --cov-report=term-missing:skip-covered --cov-report=html
 	@echo ""
 	@echo "HTML report: open htmlcov/index.html"
 

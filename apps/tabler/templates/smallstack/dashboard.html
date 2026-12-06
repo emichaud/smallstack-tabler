@@ -33,6 +33,21 @@
 <div class="row row-deck row-cards dashboard-widget-grid">
     {% for w in widgets %}
     <div class="col-sm-6 col-lg-4">
+        {% widget_body w as body %}
+        {% if body %}
+        {% comment %}A widget with its own body (template_name): the title is the link, stretched over the card, so links in the body still work.{% endcomment %}
+        <div class="card card-link{% if w.data.status == 'degraded' %} border-warning{% elif w.data.status == 'down' %} border-danger{% endif %}">
+            <div class="card-body d-flex flex-column">
+                <div class="d-flex align-items-center mb-3">
+                    <span class="avatar avatar-sm me-2" style="background: rgba(var(--tblr-primary-rgb), 0.1); color: var(--tblr-primary);">
+                        {{ w.icon_safe }}
+                    </span>
+                    <a href="{{ w.url }}" class="stretched-link text-secondary fw-semibold text-uppercase text-decoration-none" style="font-size: 0.8rem; letter-spacing: 0.04em;">{{ w.title|default:w.widget.title }}</a>
+                </div>
+                <div class="widget-body">{{ body }}</div>
+            </div>
+        </div>
+        {% else %}
         <a href="{{ w.url }}" class="card card-link{% if w.data.status == 'degraded' %} border-warning{% elif w.data.status == 'down' %} border-danger{% endif %}">
             <div class="card-body">
                 <div class="d-flex align-items-center mb-3">
@@ -45,6 +60,7 @@
                 <div class="text-secondary">{{ w.data.detail }}</div>
             </div>
         </a>
+        {% endif %}
     </div>
     {% endfor %}
 </div>

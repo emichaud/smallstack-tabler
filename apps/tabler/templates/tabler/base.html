@@ -39,6 +39,7 @@
 <body class="{% block body_class %}{% endblock %}" hx-headers='{"X-CSRFToken": "{{ csrf_token }}"}'
       data-sidebar-state="{% block sidebar_state %}disabled{% endblock %}" data-no-stepper>
     <script src="{% static 'tabler/js/tabler_body_init.js' %}"></script>
+    {% if request.view_as %}{% include "access/includes/view_as_bar.html" %}{% endif %}
     <div class="page">
         <!-- Top Navbar -->
         {% block navbar %}

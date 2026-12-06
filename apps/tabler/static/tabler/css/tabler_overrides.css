@@ -57,6 +57,11 @@ body:not(.theme-dark) {
     --input-border: var(--tblr-border-color, #e6e7e9);
     --code-bg: rgba(0, 0, 0, 0.04);
     --control-height: 36px;
+    /* Toggle buttons (condition-builder chips, segmented bars): port of core.css v0.35 */
+    --pressed-bg: color-mix(in srgb, var(--tblr-primary) 22%, var(--input-bg));
+    --pressed-fg: var(--body-fg);
+    --pressed-border: color-mix(in srgb, var(--tblr-primary) 70%, var(--body-fg));
+    --toggle-border: color-mix(in srgb, var(--body-fg) 60%, var(--input-bg));
 }
 
 /* ── Dark-mode SmallStack-var aliases ─────────────────────────────
@@ -101,6 +106,11 @@ body.theme-dark, [data-bs-theme="dark"] {
     --input-border: var(--tblr-border-color);
     --code-bg: rgba(245, 159, 0, 0.08);
     --control-height: 36px;
+    /* Toggle buttons (condition-builder chips, segmented bars): port of core.css v0.35 */
+    --pressed-bg: color-mix(in srgb, var(--tblr-primary) 22%, var(--input-bg));
+    --pressed-fg: var(--body-fg);
+    --pressed-border: color-mix(in srgb, var(--tblr-primary) 70%, var(--body-fg));
+    --toggle-border: color-mix(in srgb, var(--body-fg) 60%, var(--input-bg));
     /* Tabler 1.4 sets --tblr-code-bg to #111827 in dark mode — identical
        to the body background — so <code> pills (e.g. request paths in the
        activity tables) render darker than the card and look recessed.
@@ -3423,3 +3433,115 @@ a.dashboard-widget.widget-status-error   { border-left-color: var(--error-fg); }
     color: var(--primary);
     font-weight: 600;
 }
+
+/* ── v0.35 ports from components.css ─────────────────────────────── */
+/* A small SmallStack-class link/button (not Bootstrap's .btn) shrinks too. */
+.btn-sm:not(.btn),
+a.btn-sm:not(.btn):link,
+a.btn-sm:not(.btn):visited {
+    padding: 0.25rem 0.6rem;
+    font-size: 0.8rem;
+}
+
+/* The widget card (smallstack/widgets/card.html) on the dashboards grid and
+   the Explorer index, in Tabler's card language: never ported before v0.35. */
+.dashboard-widget-grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fill, minmax(240px, 1fr));
+    gap: 1rem;
+}
+a.dashboard-widget,
+a.dashboard-widget:link,
+a.dashboard-widget:visited,
+a.dashboard-widget:hover,
+a.dashboard-widget:active,
+.dashboard-widget--custom {
+    display: flex;
+    flex-direction: column;
+    gap: 0.5rem;
+    background: var(--tblr-card-bg, var(--card-bg));
+    border: 1px solid var(--tblr-border-color);
+    border-left: 3px solid var(--tblr-primary);
+    border-radius: var(--tblr-border-radius, 4px);
+    padding: 1rem 1.1rem;
+    text-decoration: none !important;
+    color: var(--tblr-body-color) !important;
+    transition: border-color 0.15s, background 0.15s;
+}
+a.dashboard-widget:hover,
+.dashboard-widget--custom:hover,
+.dashboard-widget--custom:focus-within {
+    border-color: color-mix(in srgb, var(--tblr-primary) 45%, transparent);
+    border-left-color: var(--tblr-primary);
+    background: color-mix(in srgb, var(--tblr-primary) 4%, var(--tblr-card-bg, var(--card-bg)));
+}
+.dashboard-widget .widget-header { display: flex; align-items: center; gap: 0.5rem; }
+.dashboard-widget .widget-icon {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    width: 22px;
+    height: 22px;
+    color: var(--tblr-primary);
+    flex-shrink: 0;
+}
+.dashboard-widget .widget-icon svg { width: 20px; height: 20px; }
+.dashboard-widget .widget-title {
+    font-size: 0.75rem;
+    font-weight: 600;
+    text-transform: uppercase;
+    letter-spacing: 0.04em;
+    color: var(--tblr-secondary-color, var(--tblr-muted));
+}
+.dashboard-widget .widget-headline {
+    font-size: 1.35rem;
+    font-weight: 600;
+    line-height: 1.2;
+    font-variant-numeric: tabular-nums;
+}
+.dashboard-widget .widget-detail {
+    font-size: 0.8125rem;
+    color: var(--tblr-secondary-color, var(--tblr-muted));
+    line-height: 1.45;
+}
+.dashboard-widget.widget-status-operational .widget-headline { color: var(--success-fg); }
+.dashboard-widget.widget-status-degraded    .widget-headline { color: var(--warning-fg); }
+.dashboard-widget.widget-status-down        .widget-headline { color: var(--error-fg); }
+a.dashboard-widget.widget-status-operational { border-left-color: var(--success-fg); }
+a.dashboard-widget.widget-status-degraded    { border-left-color: var(--warning-fg); }
+a.dashboard-widget.widget-status-down        { border-left-color: var(--error-fg); }
+.dashboard-widget-span-2 { grid-column: span 2; }
+.dashboard-widget-span-3 { grid-column: span 3; }
+
+/* A dashboard widget that brings its own body (template_name): the frame is a
+   div and the title link is stretched over it; links in the body sit above. */
+.dashboard-widget--custom { position: relative; }
+.dashboard-widget--custom .widget-link,
+.dashboard-widget--custom .widget-link:link,
+.dashboard-widget--custom .widget-link:visited {
+    color: var(--body-quiet-color);
+    text-decoration: none;
+}
+.dashboard-widget--custom .widget-link::after {
+    content: "";
+    position: absolute;
+    inset: 0;
+    border-radius: inherit;
+}
+.dashboard-widget--custom .widget-link:focus-visible { outline: none; }
+.dashboard-widget--custom:has(.widget-link:focus-visible) {
+    outline: 2px solid var(--tblr-primary);
+    outline-offset: 2px;
+}
+.dashboard-widget .widget-body { flex: 1; min-height: 0; font-size: 0.85rem; }
+.dashboard-widget--custom .widget-body :is(a, button, input, select, textarea, summary),
+.card .widget-body :is(a, button, input, select, textarea, summary) {
+    position: relative;
+    z-index: 2;
+}
+.dashboard-widget--custom.widget-status-operational,
+.dashboard-widget--custom.widget-status-ok { border-left-color: var(--success-fg); }
+.dashboard-widget--custom.widget-status-degraded,
+.dashboard-widget--custom.widget-status-warning { border-left-color: var(--warning-fg); }
+.dashboard-widget--custom.widget-status-down,
+.dashboard-widget--custom.widget-status-error { border-left-color: var(--error-fg); }

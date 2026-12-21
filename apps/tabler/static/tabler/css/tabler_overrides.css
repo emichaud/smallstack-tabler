@@ -2710,6 +2710,8 @@ a.btn-outline:not(.btn):visited {
     clip: rect(0, 0, 0, 0);
     white-space: nowrap;
     border: 0;
+    /* Never shown, but Lighthouse's legible-font-size audit counts it (v0.39). */
+    font-size: 16px !important;
 }
 
 
@@ -2718,6 +2720,11 @@ a.btn-outline:not(.btn):visited {
    live here and resolve through the aliases above. ── */
 /* Numeric columns: the header label sits over the numbers it sorts. */
 .crud-table thead th.th-right .th-sort { justify-content: flex-end; text-align: right; }
+/* A header's label (.th-label, v0.39) shrinks within its column; the sort arrow keeps its place. */
+.th-sort { min-width: 0; }
+.th-label { min-width: 0; }
+.th-sort > [aria-hidden] { flex: none; }
+.th-sort:focus-visible { outline-offset: -2px; }
 .crud-table thead th.th-right { text-align: right; }
 .crud-table td.num { text-align: right; font-variant-numeric: tabular-nums; }
 /* --------------------------------------------------------------------------
@@ -2733,6 +2740,8 @@ a.btn-outline:not(.btn):visited {
    -------------------------------------------------------------------------- */
 .crud-table thead th[data-field] {
     position: relative;
+    /* Whatever a header holds stays in its column, never over the next (v0.39). */
+    overflow: hidden;
 }
 /* A resized table can be wider than the card. The wrapper must scroll it, not
    hand its min-content width up to a flex/grid ancestor (which would widen the
@@ -2745,9 +2754,9 @@ a.btn-outline:not(.btn):visited {
 .col-resizer {
     position: absolute;
     top: 0;
-    right: -5px;
+    right: 0;   /* inside the header, which clips what it holds */
     bottom: 0;
-    width: 10px;
+    width: 8px;
     cursor: col-resize;
     touch-action: none;
     user-select: none;
@@ -2764,7 +2773,7 @@ a.btn-outline:not(.btn):visited {
     position: absolute;
     top: 20%;
     bottom: 20%;
-    left: 4px;
+    left: 6px;   /* on the column's edge */
     width: 2px;
     border-radius: 1px;
     background: transparent;
@@ -2792,7 +2801,7 @@ a.btn-outline:not(.btn):visited {
     width: 6px;
 }
 .crud-table thead th[data-field]:last-child .col-resizer::after {
-    left: 2px;
+    left: 4px;
 }
 
 /* Wrap mode — the "Wrap text" tool: cells wrap instead of clipping. */
@@ -2956,7 +2965,7 @@ a.btn-outline:not(.btn):visited {
 .activity-kv li:last-child { border-bottom: none; }
 .activity-kv .k { color: var(--body-quiet-color); flex: 0 0 auto; }
 .activity-kv .v { text-align: right; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-variant-numeric: tabular-nums; }
-.activity-mono { font-family: ui-monospace, "Cascadia Code", Menlo, Consolas, monospace; font-size: 0.85rem; }
+.activity-mono { font-family: ui-monospace, "Cascadia Code", Menlo, Consolas, monospace; font-size: 0.875rem; }
 
 /* Header tools (the right side of page-header-bleed): ONE row — a compact
    inline stat strip and the window picker — so the header stays one line
@@ -3027,7 +3036,7 @@ a.btn-outline:not(.btn):visited {
 .activity-grid { display: grid; grid-template-columns: minmax(0, 2fr) minmax(0, 1fr); gap: 24px; margin-bottom: 24px; }
 .activity-grid-even { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 24px; margin-bottom: 24px; }
 @media (max-width: 900px) {
-    .activity-grid, .activity-grid-even { grid-template-columns: 1fr; }
+    .activity-grid, .activity-grid-even { grid-template-columns: minmax(0, 1fr); }
 }
 
 /* A page that puts the display palette in its own header (calendar Events) must
@@ -3430,7 +3439,10 @@ a.dashboard-widget.widget-status-error   { border-left-color: var(--error-fg); }
 .filter-toggle.active {
     background: color-mix(in srgb, var(--primary) 15%, var(--body-bg));
     border-color: var(--primary);
-    color: var(--primary);
+    /* Body text, not --primary: --primary text is under 4.5:1 on light accents
+       (orange/yellow); the border and an underline carry the accent. */
+    color: var(--body-fg);
+    box-shadow: inset 0 -2px 0 var(--primary);
     font-weight: 600;
 }
 
@@ -3504,6 +3516,9 @@ a.dashboard-widget:hover,
     color: var(--tblr-secondary-color, var(--tblr-muted));
     line-height: 1.45;
 }
+@media (max-width: 600px) {
+    .dashboard-widget .widget-detail { font-size: 0.875rem; }
+}
 .dashboard-widget.widget-status-operational .widget-headline { color: var(--success-fg); }
 .dashboard-widget.widget-status-degraded    .widget-headline { color: var(--warning-fg); }
 .dashboard-widget.widget-status-down        .widget-headline { color: var(--error-fg); }
@@ -3545,3 +3560,55 @@ a.dashboard-widget.widget-status-down        { border-left-color: var(--error-fg
 .dashboard-widget--custom.widget-status-warning { border-left-color: var(--warning-fg); }
 .dashboard-widget--custom.widget-status-down,
 .dashboard-widget--custom.widget-status-error { border-left-color: var(--error-fg); }
+
+/* ── Cookie banner (v0.36+): server-rendered, fades in after first paint ──
+   Text painted at opacity 0 isn't an LCP candidate, so the banner stops being
+   the page's LCP element; pointer-events keeps the unseen banner from taking
+   taps. No fade under reduced motion. */
+.cookie-banner {
+    position: fixed;
+    bottom: 0;
+    left: 0;
+    right: 0;
+    z-index: 1050;
+    margin: 0;
+    animation: cookie-banner-in 0.3s ease-out 0.5s both;
+}
+@keyframes cookie-banner-in {
+    from { opacity: 0; pointer-events: none; }
+    to { opacity: 1; pointer-events: auto; }
+}
+@media (prefers-reduced-motion: reduce) {
+    .cookie-banner { animation-duration: 1ms; animation-timing-function: step-end; }
+}
+
+/* ── Messages container (v0.36+): always on the page for out-of-band messages ──
+   Empty, it takes no room. Upstream's .message markup (what an htmx partial
+   swaps in) gets Tabler's alert look; theme.js wires its close button. */
+.messages-container:empty { display: none; }
+.messages-container:not(:empty) { margin-top: 0.5rem; }
+.messages-container .message {
+    display: flex;
+    align-items: flex-start;
+    justify-content: space-between;
+    gap: 0.75rem;
+    margin-bottom: 0.75rem;
+    padding: 0.75rem 1rem;
+    border: 1px solid var(--tblr-border-color);
+    border-left: 3px solid var(--tblr-info);
+    border-radius: var(--tblr-border-radius, 4px);
+    background: var(--tblr-bg-surface, var(--card-bg));
+    color: var(--tblr-body-color);
+    transition: opacity 0.3s, transform 0.3s;
+}
+.messages-container .message.success { border-left-color: var(--tblr-success); }
+.messages-container .message.warning { border-left-color: var(--tblr-warning); }
+.messages-container .message.error   { border-left-color: var(--tblr-danger); }
+.messages-container .message-close {
+    border: 0;
+    background: transparent;
+    color: var(--tblr-secondary-color, var(--tblr-muted));
+    font-size: 1.25rem;
+    line-height: 1;
+    cursor: pointer;
+}

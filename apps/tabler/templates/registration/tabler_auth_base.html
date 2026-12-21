@@ -5,6 +5,8 @@
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>{% block title %}{% endblock %} | {{ brand.name }}</title>
+    {# The snippet a search engine shows under the title; help pages fill it from their own summary. #}
+    <meta name="description" content="{% block meta_description %}{{ brand.tagline }}{% endblock %}">
 
     <!-- Blocking first-paint script (no inline JS: the CSP's script-src is 'self') -->
     <script src="{% static 'tabler/js/tabler_init.js' %}"></script>

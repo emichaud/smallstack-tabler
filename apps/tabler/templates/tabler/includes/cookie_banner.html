@@ -1,14 +1,17 @@
 {% load static %}
-{% if brand.cookie_banner %}
-<div id="cookie-banner" class="cookie-banner" style="display:none; position:fixed; bottom:0; left:0; right:0; z-index:1050;">
+{% comment %}Upstream's server-rendered banner (v0.36+) in Tabler dress: left out once the cookie_consent cookie comes back. Accept is a form, so it works without JavaScript (POST to cookie_consent, which sets the cookie and comes back); with it, cookie_banner.js sets the cookie in place (data-ss-prevent stops the submit). It fades in after first paint (tabler_overrides.css) so it isn't the page's LCP element.{% endcomment %}
+{% if brand.cookie_banner and not request.COOKIES.cookie_consent %}
+<form id="cookie-banner" class="cookie-banner" method="post" action="{% url 'cookie_consent' %}" aria-label="Cookie notice">
+    {% csrf_token %}
+    <input type="hidden" name="next" value="{{ request.get_full_path }}">
     <div class="container-xl">
         <div class="alert alert-info d-flex align-items-center justify-content-between mb-0 rounded-0 rounded-top">
             <span>
                 This site uses cookies to ensure you get the best experience.{% if brand.privacy_url %} <a href="{{ brand.privacy_url }}">Learn more</a>{% endif %}
             </span>
-            <button class="btn btn-primary btn-sm ms-3" data-ss-action="acceptCookies">Accept</button>
+            <button type="submit" class="btn btn-primary btn-sm ms-3" data-ss-action="acceptCookies" data-ss-prevent>Accept</button>
         </div>
     </div>
-</div>
-<script src="{% static 'smallstack/js/templates/includes/cookie_banner.js' %}"></script>
+</form>
+<script src="{% static 'smallstack/js/templates/includes/cookie_banner.js' %}" defer></script>
 {% endif %}

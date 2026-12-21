@@ -53,6 +53,13 @@
     <div class="card-body">
         <form method="POST" {% if form.is_multipart %}enctype="multipart/form-data"{% endif %}>
             {% csrf_token %}
+            {% comment %}The version the page opened at (v0.39 row versions): a save made after someone else's is refused, as a non-field error, not written over it.{% endcomment %}
+            {% if row_version %}<input type="hidden" name="{{ row_version_input }}" value="{{ row_version }}">{% endif %}
+            {% if form.non_field_errors %}
+            <div class="alert alert-danger" role="alert">
+                {% for error in form.non_field_errors %}<div>{{ error }}</div>{% endfor %}
+            </div>
+            {% endif %}
             {% for field in form %}
             <div class="mb-3{% if field.errors %} is-invalid{% endif %}">
                 {% if field.field.widget.input_type == "checkbox" %}

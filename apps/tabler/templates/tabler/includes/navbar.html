@@ -22,8 +22,12 @@
         <!-- Nav links (content pages only) -->
         <div class="collapse navbar-collapse" id="navbar-menu">
             <ul class="navbar-nav ms-auto">
+                {% comment %} The current page's link carries aria-current="page" (upstream G6-6). A dropdown's
+                   parent marks its section on the <li> (Tabler's .nav-item.active), not the "#" toggle,
+                   so only real links to the current page say "current". {% endcomment %}
+                {% nav_active 'website:home' as home_active %}
                 <li class="nav-item">
-                    <a class="nav-link {% nav_active 'website:home' %}" href="{% url 'website:home' %}">
+                    <a class="nav-link {{ home_active }}" href="{% url 'website:home' %}"{% if home_active %} aria-current="page"{% endif %}>
                         <span class="nav-link-icon">
                             <svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 9l9-7 9 7v11a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"></path><polyline points="9 22 9 12 15 12 15 22"></polyline></svg>
                         </span>
@@ -31,8 +35,9 @@
                     </a>
                 </li>
                 {% url 'showcase:search' as showcase_search_url %}{% if showcase_search_url %}
+                {% nav_active 'showcase:search' as search_active %}
                 <li class="nav-item">
-                    <a class="nav-link {% nav_active 'showcase:search' %}" href="{{ showcase_search_url }}">
+                    <a class="nav-link {{ search_active }}" href="{{ showcase_search_url }}"{% if search_active %} aria-current="page"{% endif %}>
                         <span class="nav-link-icon">
                             <svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="11" cy="11" r="8"></circle><line x1="21" y1="21" x2="16.65" y2="16.65"></line></svg>
                         </span>
@@ -43,38 +48,39 @@
                    an item with children is a dropdown, as in upstream's sidebar. {% endcomment %}
                 {% for group in nav_items %}{% if group.section == "main" %}{% for item in group.items %}
                 {% if item.children %}
-                <li class="nav-item dropdown">
-                    <a class="nav-link dropdown-toggle{% if item.active or item.has_active_child %} active{% endif %}" href="#" data-bs-toggle="dropdown" data-bs-auto-close="outside" role="button" aria-expanded="false">
+                <li class="nav-item dropdown{% if item.active or item.has_active_child %} active{% endif %}">
+                    <a class="nav-link dropdown-toggle" href="#" data-bs-toggle="dropdown" data-bs-auto-close="outside" role="button" aria-expanded="false">
                         {% if item.icon_svg %}<span class="nav-link-icon">{{ item.icon_svg|safe }}</span>{% endif %}
                         <span class="nav-link-title">{{ item.label }}</span>
                     </a>
                     <div class="dropdown-menu">
                         {% for child in item.children %}
-                        <a class="dropdown-item{% if child.active %} active{% endif %}" href="{{ child.url }}">{{ child.label }}</a>
+                        <a class="dropdown-item{% if child.active %} active{% endif %}" href="{{ child.url }}"{% if child.active %} aria-current="page"{% endif %}>{{ child.label }}</a>
                         {% endfor %}
                     </div>
                 </li>
                 {% else %}
                 <li class="nav-item">
-                    <a class="nav-link{% if item.active %} active{% endif %}" href="{{ item.url }}">
+                    <a class="nav-link{% if item.active %} active{% endif %}" href="{{ item.url }}"{% if item.active %} aria-current="page"{% endif %}>
                         {% if item.icon_svg %}<span class="nav-link-icon">{{ item.icon_svg|safe }}</span>{% endif %}
                         <span class="nav-link-title">{{ item.label }}</span>
                     </a>
                 </li>
                 {% endif %}
                 {% endfor %}{% endif %}{% endfor %}
-                <li class="nav-item dropdown">
-                    <a class="nav-link dropdown-toggle {% nav_active 'help:index' 'help:detail' 'showcase:about' 'website:changelog' %}" href="#" data-bs-toggle="dropdown" data-bs-auto-close="outside" role="button" aria-expanded="false">
+                <li class="nav-item dropdown {% nav_active 'help:index' 'help:detail' 'showcase:about' 'website:changelog' %}">
+                    <a class="nav-link dropdown-toggle" href="#" data-bs-toggle="dropdown" data-bs-auto-close="outside" role="button" aria-expanded="false">
                         <span class="nav-link-icon">
                             <svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"></circle><path d="M9.09 9a3 3 0 0 1 5.83 1c0 2-3 3-3 3"></path><line x1="12" y1="17" x2="12.01" y2="17"></line></svg>
                         </span>
                         <span class="nav-link-title">Help</span>
                     </a>
                     <div class="dropdown-menu">
-                        <a class="dropdown-item" href="{% url 'help:index' %}">
+                        {% nav_active 'help:index' 'help:detail' as docs_active %}{% nav_active 'website:changelog' as changelog_active %}
+                        <a class="dropdown-item {{ docs_active }}" href="{% url 'help:index' %}"{% if docs_active %} aria-current="page"{% endif %}>
                             Documentation
                         </a>
-                        <a class="dropdown-item" href="{% url 'website:changelog' %}">
+                        <a class="dropdown-item {{ changelog_active }}" href="{% url 'website:changelog' %}"{% if changelog_active %} aria-current="page"{% endif %}>
                             Changelog
                         </a>
                         {% url 'showcase:about' as showcase_about_url %}{% if showcase_about_url %}
@@ -90,8 +96,9 @@
                     </div>
                 </li>
                 {% if not user.is_authenticated and showcase_about_url %}
+                {% nav_active 'showcase:about' as about_active %}
                 <li class="nav-item">
-                    <a class="nav-link {% nav_active 'showcase:about' %}" href="{{ showcase_about_url }}">
+                    <a class="nav-link {{ about_active }}" href="{{ showcase_about_url }}"{% if about_active %} aria-current="page"{% endif %}>
                         <span class="nav-link-icon">
                             <svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"></circle><line x1="12" y1="16" x2="12" y2="12"></line><line x1="12" y1="8" x2="12.01" y2="8"></line></svg>
                         </span>
@@ -128,7 +135,7 @@
                     </div>
                     <div class="dropdown-apps-grid">
                         {% for group in nav_items %}{% if group.section == "admin" %}{% for item in group.items %}
-                        <a href="{{ item.url }}" class="dropdown-apps-item {% if item.active %}active{% endif %}">
+                        <a href="{{ item.url }}" class="dropdown-apps-item {% if item.active %}active{% endif %}"{% if item.active %} aria-current="page"{% endif %}>
                             <span class="dropdown-apps-icon">
                                 {{ item.icon_svg|safe }}
                             </span>

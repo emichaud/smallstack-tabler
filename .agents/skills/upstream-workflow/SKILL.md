@@ -60,6 +60,8 @@ git push origin main
 | `AGENTS.md` / `CLAUDE.md` | `AGENTS.md` holds this fork's orientation; keep the Tabler guidance and take upstream's new rows. `CLAUDE.md` stays upstream's thin `@AGENTS.md` import |
 | `docs/skills/README.md` | Take upstream's, keep the short Tabler note and the two base-theme row labels. Fork skills go in `docs/skills/local.md` |
 | `docs/skills/index.json`, `.agents/skills/`, `.claude/skills/` | Generated: take upstream's, then run `make skills-index` |
+| `pyproject.toml` — pytest `addopts` | Take upstream's, keep this fork's `-m 'not starter_content' -p apps.tabler.pytest_plugin` |
+| `apps/smallstack/templates/smallstack/partials/backup_history.html` | Take upstream's, keep `class="table-plain"` on the `<table>` |
 
 ### After Merging: Check the Tabler Side
 
@@ -80,6 +82,23 @@ BASE=$(git merge-base HEAD~1 upstream/main)   # run after committing the merge, 
 done
 git diff "$BASE" upstream/main -- apps/smallstack/static/smallstack/css/components.css
 ```
+
+### Upstream tests of upstream's own chrome
+
+Upstream tests that assert its own header, sidebar, palette menu or wordmark
+(`.topbar-nav-auto`, `<details class="topbar-menu">`, `.palette-swatch`) fail
+against the Tabler navbar. Don't edit them, and don't port the chrome: add the
+file to `UPSTREAM_CHROME_TESTS` in `apps/tabler/pytest_plugin.py` with the
+reason. If the behaviour behind the test still applies (aria-current, a
+message container, a meta tag, a form that works without JavaScript), port
+it into the Tabler templates and cover it under `apps/tabler/tests/`.
+
+Watch for upstream moving behaviour from JavaScript to the server: in v0.36
+the cookie banner became server-rendered and `cookie_banner.js` stopped
+un-hiding it, so the old Tabler banner (`display:none` until the script ran)
+would never have shown. A green test run doesn't catch that, so check the
+shadowed includes in `apps/tabler/templates/tabler/includes/` against
+upstream's.
 
 ## Releasing This Downstream
 

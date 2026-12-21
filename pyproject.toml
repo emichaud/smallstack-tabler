@@ -134,7 +134,8 @@ DJANGO_SETTINGS_MODULE = "config.settings.test"
 python_files = ["test_*.py", "*_test.py", "tests.py"]
 testpaths = ["apps"]
 # Coverage is `make coverage`, not every run: it costs ~40% of the suite's time.
-addopts = "--ds=config.settings.test -m 'not starter_content'"
+# -p apps.tabler.pytest_plugin: skips upstream tests of upstream's own header/sidebar (Tabler fork).
+addopts = "--ds=config.settings.test -m 'not starter_content' -p apps.tabler.pytest_plugin"
 filterwarnings = [
     "ignore:SMALLSTACK_TOPBAR_NAV_ITEMS:DeprecationWarning",
     # Media (.md) files served by whitenoise / read by Django's FileField during

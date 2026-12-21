@@ -32,6 +32,12 @@ name and are kept only for history.
 
 ## [Unreleased]
 
+### Changed
+
+- `config/deploy.yml` sets `WEB_CONCURRENCY: "2"`, so production keeps the two
+  gunicorn workers it had before v0.39 (upstream now defaults to 1 and ships
+  the line commented out; keep this side on a merge conflict).
+
 ## [0.39.0-tabler.1] - 2026-12-20
 
 Carries upstream **v0.39.0**, up from v0.35.1: stricter group and permission

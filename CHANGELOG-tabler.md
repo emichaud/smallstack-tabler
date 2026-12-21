@@ -32,6 +32,57 @@ name and are kept only for history.
 
 ## [Unreleased]
 
+## [0.39.0-tabler.1] - 2026-12-20
+
+Carries upstream **v0.39.0**, up from v0.35.1: stricter group and permission
+rules, gzip and faster first paint, session CSRF always on for REST writes
+(v0.36); dashboard cards that download their data and link to a page, a
+wallboard mode, help behind an ⓘ (v0.37–v0.38); edits that don't overwrite
+each other on every model (row versions), approvals that apply only to the
+target reviewed, `manage.py migration_doctor`, rate limits per API token,
+typed MCP tool output, and gunicorn workers from `WEB_CONCURRENCY` (v0.39).
+See [`CHANGELOG.md`](CHANGELOG.md) and [`UPGRADING.md`](UPGRADING.md).
+
+### Added
+- Tabler's generic CRUD form (`crud/object_form.html`) posts back
+  `_row_version` and shows non-field errors, so a save made after someone
+  else's is refused with its message instead of overwriting it.
+- `#messages-container` is always on the page, so htmx out-of-band messages
+  have a target; upstream's `.message` markup is styled as Tabler alerts.
+- The navbar marks the current page's links `aria-current="page"`; a
+  dropdown's section is marked on its `<li class="nav-item active">`, not on
+  the `#` toggle. The Help menu's own items are marked too.
+- `<meta name="description">` and the OpenGraph / Twitter tags in the Tabler
+  shells; help pages fill them from their own description.
+- `apps/tabler/pytest_plugin.py` (loaded from `addopts`) skips upstream tests
+  of upstream's own header, sidebar, palette menu and wordmark, each file with
+  its reason. Tabler tests cover aria-current and the row-version form.
+
+### Changed
+- The cookie banner is upstream's server-rendered form in Tabler dress: left
+  out once consent is given, Accept works without JavaScript, and it fades in
+  after first paint so it isn't the LCP element.
+- `tabler_overrides.css`: the v0.36–v0.39 `components.css` changes (header
+  labels and the column resizer kept inside the header, filter-toggle text in
+  body colour for contrast, legible sizes on phones, `.sr-only` font size).
+
+### Fixed
+- The cookie banner would never have shown after this merge: upstream's new
+  `cookie_banner.js` no longer un-hides it, and the old Tabler banner started
+  as `display:none`.
+
+### Notes
+- One conflict: `backup_history.html`. Took upstream's (now wrapped in
+  `.crud-table-wrap`), kept `class="table-plain"`.
+- Seven migrations apply on `make migrate` (access 0010–0012,
+  `smallstack.0010_api_rate_limits`, approvals 0003–0004,
+  `smallstack_dashboards.0016_dashboard_about`).
+- **Deploy:** gunicorn's worker count now comes from `WEB_CONCURRENCY` and
+  defaults to 1 (it was hard-coded to 2). Set `WEB_CONCURRENCY: "2"` in
+  `config/deploy.yml` to keep two workers.
+- Verified: `make lint` (ruff, mypy, skill index), `manage.py check`,
+  `api_doctor` (11/0/0), and `make test` (6566 passed, 51 skipped).
+
 ## [0.35.1-tabler.1] - 2026-12-06
 
 Carries upstream **v0.35.1**, up from v0.33.2: dataset filters that mean one

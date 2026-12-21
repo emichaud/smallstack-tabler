@@ -73,12 +73,51 @@
             staticGrid: true,
             float: false,
             animate: true,
-            columnOpts: { breakpoints: [{ w: 700, c: 1 }] },
+            // One column in reading order (top row first, left to right) when the grid
+            // narrows to it too, as on load (the view sends the cards in that order).
+            // The default ("moveScale") restacks by collision, bottom card first.
+            columnOpts: { breakpoints: [{ w: 700, c: 1, layout: "list" }] },
         }, gridEl);
     }
 
     // What a card's menu may ask of the editor (set by initEditor, for someone who can edit).
     var editorApi = null;
+
+    // The page links only its own cards' files ({% component_media cells %}). Edit
+    // mode and the card builder can place or preview any type, so the rest come in
+    // the first time either opens: stylesheets, then scripts in order, as the
+    // page's own deferred ones ran (a type's script registers its option editors).
+    var cardMediaReady = null;
+    function loadCardMedia() {
+        if (cardMediaReady) return cardMediaReady;
+        var el = document.getElementById("dash-card-media");
+        var files = el ? JSON.parse(el.textContent) : {};
+        var have = {};
+        document.querySelectorAll("link[href], script[src]").forEach(function (n) {
+            have[n.getAttribute("href") || n.getAttribute("src")] = true;
+        });
+        var waits = [];
+        function add(node) {
+            waits.push(new Promise(function (done) { node.onload = node.onerror = done; }));
+            document.head.appendChild(node);
+        }
+        (files.css || []).forEach(function (href) {
+            if (have[href]) return;
+            var link = document.createElement("link");
+            link.rel = "stylesheet";
+            link.href = href;
+            add(link);
+        });
+        (files.js || []).forEach(function (src) {
+            if (have[src]) return;
+            var script = document.createElement("script");
+            script.src = src;
+            script.async = false;
+            add(script);
+        });
+        cardMediaReady = Promise.all(waits);
+        return cardMediaReady;
+    }
 
     function initEditor(grid) {
         var dataEl = document.getElementById("dash-editor-data");
@@ -89,10 +128,28 @@
         var removed = {};
 
         function setEditing(on) {
+            if (on) loadCardMedia();
             grid.setStatic(!on);
             page.classList.toggle("dash-editing", on);
             document.body.classList.toggle("dash-editing-page", on);
         }
+
+        // Linked cards while arranging: a card's badge (← listens, sends →) or a
+        // Links panel chip, hovered or focused, outlines every card on its channel.
+        function lightLinks(channel) {
+            page.querySelectorAll(".is-link-lit").forEach(function (n) { n.classList.remove("is-link-lit"); });
+            if (!channel) return;
+            page.querySelectorAll(".dash-cell, [data-link-channel]").forEach(function (n) {
+                if (n.getAttribute("data-publish") === channel || n.getAttribute("data-listen") === channel
+                    || n.getAttribute("data-link-channel") === channel) n.classList.add("is-link-lit");
+            });
+        }
+        ["mouseover", "focusin"].forEach(function (name) {
+            page.addEventListener(name, function (ev) {
+                var on = ev.target.closest && ev.target.closest("[data-link-channel]");
+                lightLinks(on ? on.getAttribute("data-link-channel") : null);
+            });
+        });
 
         // Each card's place from its own node, not grid.save(): that strips a
         // width or height of 1 as "the default", and the server then fills in
@@ -413,31 +470,64 @@
             renderLinkFields(t);
         }
 
-        // Linked cards (the builder's block, in short): a card that can send its
-        // clicks gets "Send clicks to"; a card that draws data gets "Listen to".
-        // Channel names are cleaned as typed; the server checks them on save
-        // (components.link_problems). A column mapping is the builder's job.
-        function linkField(id, labelText, hint) {
-            var field = document.createElement("div");
-            field.className = "dash-opt-field";
-            var label = document.createElement("label");
-            label.textContent = labelText;
+        // Linked cards (the builder's block, in short). "Listen to" picks a card
+        // on this dashboard, not a name: one that sends already (its channel),
+        // or one that could (editor.idle_senders: picking it switches its
+        // sending on, under the name it would take, once this card is added).
+        // "Other channel name…" types one. A calendar's "Send clicks" starts
+        // from the column it sends (date). The server checks both on save
+        // (components.link_problems); a column match is the builder's job.
+        function listenPicker(id) {
+            var sel = document.createElement("select");
+            sel.id = id;
+            sel.className = "vTextField";
+            sel.appendChild(new Option("Nothing: show everything", ""));
+            var sending = document.createElement("optgroup");
+            sending.label = "Cards that send clicks";
+            (editor.channels || []).forEach(function (c) {
+                if (!(c.senders || []).length) return;
+                var names = c.senders.map(function (x) { return x.name; }).join(", ");
+                var cols = c.senders.map(function (x) { return x.column; }).filter(Boolean);
+                sending.appendChild(new Option(names + (cols.length ? " — a " + cols[0] : "") + " (“" + c.channel + "”)", "ch:" + c.channel));
+            });
+            if (sending.children.length) sel.appendChild(sending);
+            var idle = document.createElement("optgroup");
+            idle.label = "Cards that could send (this turns it on)";
+            (editor.idle_senders || []).forEach(function (c) {
+                idle.appendChild(new Option(c.name + (c.column ? " — a " + c.column : "") + " (“" + c.channel + "”)", "wire:" + c.id));
+            });
+            if (idle.children.length) sel.appendChild(idle);
+            sel.appendChild(new Option("Other channel name…", "other"));
+            return sel;
+        }
+        function cleanChannel(v) {
+            return v.trim().toLowerCase().replace(/[^a-z0-9_-]+/g, "-").replace(/^[-_]+|[-_]+$/g, "").slice(0, 40);
+        }
+        function nameInput(id, placeholder) {
             var input = document.createElement("input");
             input.type = "text";
             input.id = id;
             input.className = "vTextField";
             input.maxLength = 40;
-            input.placeholder = "e.g. day";
-            input.addEventListener("change", function () {
-                input.value = input.value.trim().toLowerCase().replace(/[^a-z0-9_-]+/g, "-").replace(/^-+|-+$/g, "");
-            });
-            label.appendChild(input);
-            field.appendChild(label);
+            input.placeholder = placeholder;
+            input.autocomplete = "off";
+            input.addEventListener("change", function () { input.value = cleanChannel(input.value); });
+            return input;
+        }
+        function hintLine(text) {
             var p = document.createElement("p");
             p.className = "dash-hint";
-            p.textContent = hint;
-            field.appendChild(p);
-            return field;
+            p.textContent = text;
+            return p;
+        }
+        // A name no card on this dashboard uses yet, from *base*.
+        function freshChannel(base) {
+            var used = {};
+            (editor.channels || []).forEach(function (c) { used[c.channel] = true; });
+            (editor.idle_senders || []).forEach(function (c) { used[c.channel] = true; });
+            var name = base, n = 2;
+            while (used[name]) { name = base.slice(0, 37) + "-" + n; n += 1; }
+            return name;
         }
         function renderLinkFields(t) {
             if (!t || t.type === "__component" || !(t.publishes || t.needs_metric)) return;
@@ -450,14 +540,82 @@
             var row = document.createElement("div");
             row.className = "dash-link-row";
             if (t.publishes && !t.needs_metric) {   // the calendar; charts link in the builder
-                row.appendChild(linkField("dash-add-publish", "Send clicks to", "A click on a day narrows the cards listening here to that day."));
+                var field = document.createElement("div");
+                field.className = "dash-opt-field";
+                var on = document.createElement("label");
+                on.className = "dash-check";
+                var box = document.createElement("input");
+                box.type = "checkbox";
+                box.id = "dash-add-publish-on";
+                on.appendChild(box);
+                on.appendChild(document.createTextNode(" Send clicks on a day to other cards"));
+                field.appendChild(on);
+                var pub = nameInput("dash-add-publish", "date");
+                pub.setAttribute("aria-label", "Channel name");
+                pub.hidden = true;
+                field.appendChild(pub);
+                field.appendChild(hintLine("A click on a day narrows the cards listening to it, on their own date column."));
+                box.addEventListener("change", function () {
+                    pub.hidden = !box.checked;
+                    if (box.checked && !pub.value) pub.value = freshChannel("date");
+                    if (!box.checked) pub.value = "";
+                });
+                row.appendChild(field);
             }
             if (t.needs_metric) {
-                row.appendChild(linkField("dash-add-listen", "Listen to", "Show only what a click on that channel selects. To match a different column, use Edit card."));
+                var lf = document.createElement("div");
+                lf.className = "dash-opt-field";
+                var label = document.createElement("label");
+                label.setAttribute("for", "dash-add-listen-pick");
+                label.textContent = "Narrowed by clicks on";
+                lf.appendChild(label);
+                var pick = listenPicker("dash-add-listen-pick");
+                lf.appendChild(pick);
+                var other = nameInput("dash-add-listen", "channel name");
+                other.setAttribute("aria-label", "Channel name");
+                other.hidden = true;
+                lf.appendChild(other);
+                var said = hintLine("This card shows only what's clicked there. To match a different column, use Edit card.");
+                lf.appendChild(said);
+                pick.addEventListener("change", function () {
+                    other.hidden = pick.value !== "other";
+                    if (pick.value !== "other") other.value = "";
+                    var wire = pick.value.indexOf("wire:") === 0;
+                    said.textContent = wire
+                        ? "Adding this card also switches on sending clicks from that card."
+                        : "This card shows only what's clicked there. To match a different column, use Edit card.";
+                });
+                row.appendChild(lf);
             }
             group.appendChild(row);
             optionsBox.appendChild(group);
         }
+        // What "Listen to" picked: {channel, wire?: {id, channel}} or null.
+        function pickedListen() {
+            var pick = document.getElementById("dash-add-listen-pick");
+            if (!pick || !pick.value) return null;
+            if (pick.value === "other") {
+                var typed = cleanChannel(document.getElementById("dash-add-listen").value || "");
+                return typed ? { channel: typed } : null;
+            }
+            if (pick.value.indexOf("ch:") === 0) return { channel: pick.value.slice(3) };
+            var id = pick.value.slice(5);
+            var idle = (editor.idle_senders || []).filter(function (c) { return c.id === id; })[0];
+            return idle ? { channel: idle.channel, wire: { id: idle.id, channel: idle.channel } } : null;
+        }
+        // Switch a card's sending on (PATCH …/cells/<id>/, options merged).
+        function wireSender(wire) {
+            if (!wire) return Promise.resolve({ ok: true });
+            return fetch(page.dataset.cardApiUrl.replace("CELL", encodeURIComponent(wire.id)), {
+                method: "PATCH",
+                headers: { "Content-Type": "application/json", "X-CSRFToken": csrf() },
+                body: JSON.stringify({ options: { publish: wire.channel } }),
+                credentials: "same-origin",
+            }).then(function (resp) {
+                return resp.json().then(function (data) { return { ok: resp.ok, data: data }; });
+            });
+        }
+        if (window.SmallStackDashboards) window.SmallStackDashboards.wireSender = wireSender;
         function readOptions(cell) {
             optionsBox.querySelectorAll("[name^='opt:']").forEach(function (input) {
                 var name = input.name.slice(4), kind = input.dataset.optType;
@@ -480,9 +638,12 @@
                 (ticked[box.dataset.multi] = ticked[box.dataset.multi] || []).push(box.value);
             });
             Object.keys(ticked).forEach(function (name) { cell.options[name] = ticked[name].join(","); });
-            var pub = document.getElementById("dash-add-publish"), lis = document.getElementById("dash-add-listen");
-            if (pub && pub.value.trim()) cell.options.publish = pub.value.trim();
-            if (lis && lis.value.trim()) cell.options.listen = { channel: lis.value.trim() };
+            var pub = document.getElementById("dash-add-publish"), heard = pickedListen();
+            if (pub && pub.value.trim()) cell.options.publish = cleanChannel(pub.value);
+            if (heard) {
+                cell.options.listen = { channel: heard.channel };
+                if (heard.wire) Object.defineProperty(cell, "wire", { value: heard.wire, enumerable: false });
+            }
             Object.keys(customValues).forEach(function (name) { cell.options[name] = customValues[name]; });
         }
 
@@ -499,8 +660,10 @@
         typeSel.addEventListener("change", syncType);
 
         document.getElementById("dash-add").addEventListener("click", function () {
-            syncType();
-            dialog.showModal();
+            loadCardMedia().then(function () {
+                syncType();
+                dialog.showModal();
+            });
         });
         document.getElementById("dash-add-cancel").addEventListener("click", function () { dialog.close(); });
 
@@ -551,7 +714,15 @@
                     return false;
                 }
                 return addOne(cell).then(function (r) {
+                    // Listening to a card that didn't send yet: switch its sending on too.
+                    if (!r.ok || !cell.wire) return r;
+                    return wireSender(cell.wire).then(function (w) {
+                        if (!w.ok) r.wireErrors = w.data.problems || [w.data.error || "That card's sending wasn't switched on."];
+                        return r;
+                    });
+                }).then(function (r) {
                     if (r.ok) markArrange(r.data.cell && r.data.cell.id);
+                    if (r.wireErrors) { showErrors(["The card was added, but: "].concat(r.wireErrors)); return false; }
                     if (moved.conflict) {
                         // The moves were stale; the card isn't lost, and the reload
                         // still lands at it in edit mode.
@@ -629,7 +800,22 @@
                     headers: { "X-Requested-With": "XMLHttpRequest" },
                 }).then(function (resp) {
                     var json = (resp.headers.get("Content-Type") || "").indexOf("json") >= 0;
-                    if (resp.ok && json) { window.location.reload(); return null; }
+                    if (resp.ok && json) {
+                        // Listen to a card that didn't send yet (the builder's pick, form.dataset.wire):
+                        // its sending goes on now this card is saved; a refusal shows after the reload.
+                        var wire = form.dataset.wire ? JSON.parse(form.dataset.wire) : null;
+                        var api = window.SmallStackDashboards || {};
+                        var wired = wire && api.wireSender ? api.wireSender(wire) : Promise.resolve({ ok: true });
+                        return wired.catch(function () { return { ok: false }; }).then(function (w) {
+                            if (!w.ok) {   // back in arranging, where the one-ended channel is listed
+                                var back = new URL(window.location.href);
+                                back.searchParams.set("arrange", "1");
+                                history.replaceState(history.state, "", back.pathname + back.search + back.hash);
+                            }
+                            window.location.reload();
+                            return null;
+                        });
+                    }
                     // 422: what was wrong; 409: the card changed meanwhile (W3-3). Either way the
                     // dialog comes back with what was typed and the reason.
                     if (resp.status === 422 || resp.status === 409) {
@@ -658,12 +844,13 @@
         return function open(url) {
             note("Loading the card…");
             dialog.showModal();
-            fetch(url, { credentials: "same-origin", headers: { "X-Requested-With": "XMLHttpRequest" } })
+            var html = fetch(url, { credentials: "same-origin", headers: { "X-Requested-With": "XMLHttpRequest" } })
                 .then(function (resp) {
                     if (!resp.ok) throw new Error("not found");
                     return resp.text();
-                })
-                .then(mount)
+                });
+            Promise.all([html, loadCardMedia()])
+                .then(function (got) { mount(got[0]); })
                 .catch(function () { note("This card couldn't be opened for editing."); });
         };
     }
@@ -730,6 +917,8 @@
             show("edit", !!attr("data-edit-url"));
             link("metric", attr("data-metric-url"));
             link("metric-edit", attr("data-metric-edit-url"));
+            link("export", attr("data-export-url"));
+            link("export-rows", attr("data-rows-export-url"));
             // A saved card other dashboards show can be made this one's own; a card
             // that is already this dashboard's can be given a metric of its own.
             show("unique", copy && linked);
@@ -814,8 +1003,8 @@
                 var body = page.querySelector('.dash-cell[data-cell-id="' + CSS.escape(id) + '"] .dash-cell-body');
                 close(true);
                 if (body && window.htmx) window.htmx.trigger(body, "dash-refresh");
-            } else if (action === "metric" || action === "metric-edit") {
-                close(false);  // the link goes on to the metric
+            } else if (action === "metric" || action === "metric-edit" || action === "export" || action === "export-rows") {
+                close(false);  // the link goes on: to the metric, or the download
             } else if (action === "remove") {
                 ask({
                     text: "Remove this card? Its metric stays.",
@@ -869,6 +1058,136 @@
         });
     }
 
+    // The header's ⋯ menu (dashboard_controls.html): a <details>, so it opens
+    // without script; here it also closes on Escape (focus back on its button),
+    // on a click outside, and once an entry is chosen (a dialog may open).
+    function headerMenu() {
+        var menu = document.querySelector("[data-dash-more]");
+        if (!menu) return;
+        var toggle = menu.querySelector("summary");
+        document.addEventListener("click", function (ev) {
+            if (menu.open && !menu.contains(ev.target)) menu.open = false;
+        });
+        menu.addEventListener("keydown", function (ev) {
+            if (ev.key === "Escape" && menu.open) {
+                ev.preventDefault();
+                menu.open = false;
+                toggle.focus();
+            }
+        });
+        menu.querySelector(".dash-header-menu").addEventListener("click", function (ev) {
+            if (ev.target.closest("a, button")) menu.open = false;
+        });
+        menu.addEventListener("toggle", function () {
+            if (!menu.open) return;
+            var first = menu.querySelector(".dash-header-menu a, .dash-header-menu button");
+            if (first) first.focus();
+        });
+    }
+
+    // -- the wall screen ------------------------------------------------------
+    // body.dash-wall: the dashboard without the site's menus, its grid stretched
+    // to the screen's height, refreshing on its own, with a strip saying what's
+    // on and the time. ?kiosk=1 opens the page so (a TV: no click needed); the
+    // ⛶ beside Refresh, or F, enters it on this device in the browser's full
+    // screen, and leaving full screen (Esc) leaves it. While it's on the pointer
+    // hides when idle, and the screen is asked to stay awake where it can be.
+    var WALL_REFRESH = 60;   // seconds, unless the dashboard refreshes on its own
+    var MIN_ROW = 40;        // px: below it the screen scrolls rather than squash a card
+    function wallScreen(grid) {
+        var body = document.body;
+        var page = document.getElementById("dash-page");
+        var btn = document.getElementById("dash-wall");
+        if (!page) return;
+        var kiosk = body.classList.contains("dash-wall--kiosk");
+        var timers = [], lock = null, idle = null;
+
+        function fit() {
+            if (!grid || !body.classList.contains("dash-wall")) return;
+            var rows = 0;
+            grid.engine.nodes.forEach(function (n) { rows = Math.max(rows, n.y + n.h); });
+            if (!rows || grid.getColumn() === 1) { grid.cellHeight(70); return; }
+            var top = page.getBoundingClientRect().top + window.scrollY;
+            var room = window.innerHeight - top - 12;
+            grid.cellHeight(Math.max(MIN_ROW, Math.floor(room / rows)));
+        }
+        function clock() {
+            var t = new Date().toLocaleTimeString([], { hour: "numeric", minute: "2-digit" });
+            document.querySelectorAll("[data-dash-clock]").forEach(function (n) { n.textContent = t; });
+        }
+        function awake() {
+            if (!navigator.wakeLock || lock) return;
+            navigator.wakeLock.request("screen").then(function (l) {
+                lock = l;
+                lock.addEventListener("release", function () { lock = null; });
+            }).catch(function () {});
+        }
+        function stir() {
+            body.classList.remove("is-idle");
+            clearTimeout(idle);
+            idle = setTimeout(function () { body.classList.add("is-idle"); }, 3000);
+        }
+        function on() {
+            body.classList.add("dash-wall");
+            clock();
+            timers.push(setInterval(clock, 15000));
+            // A dashboard with its own refresh already re-fetches (hx-trigger "every Ns").
+            if (!page.hasAttribute("data-refresh-seconds")) {
+                timers.push(setInterval(function () {
+                    document.querySelectorAll(".dash-cell-body").forEach(function (el) {
+                        if (window.htmx) window.htmx.trigger(el, "dash-refresh");
+                    });
+                }, WALL_REFRESH * 1000));
+            }
+            awake();
+            document.addEventListener("mousemove", stir);
+            stir();
+            fit();
+        }
+        function off() {
+            if (kiosk) return;   // the page is the wall screen; its Exit link leaves
+            body.classList.remove("dash-wall", "is-idle");
+            timers.forEach(clearInterval);
+            timers = [];
+            clearTimeout(idle);
+            document.removeEventListener("mousemove", stir);
+            if (lock) lock.release().catch(function () {});
+            if (grid) grid.cellHeight(70);
+            if (btn) btn.focus();
+        }
+        function enter() {
+            if (body.classList.contains("dash-editing-page")) return;
+            on();
+            var root = document.documentElement;
+            if (root.requestFullscreen) root.requestFullscreen().catch(function () {});
+        }
+        function leave() {
+            if (document.fullscreenElement) document.exitFullscreen().catch(function () {});
+            else off();
+        }
+
+        if (btn) btn.addEventListener("click", enter);
+        var exit = document.querySelector("[data-dash-wall-exit]");
+        if (exit) exit.addEventListener("click", leave);
+        document.addEventListener("fullscreenchange", function () {
+            if (!document.fullscreenElement && body.classList.contains("dash-wall")) off();
+            else fit();
+        });
+        document.addEventListener("visibilitychange", function () {
+            if (document.visibilityState === "visible" && body.classList.contains("dash-wall")) awake();
+        });
+        window.addEventListener("resize", fit);
+        document.addEventListener("keydown", function (ev) {
+            if (ev.key !== "f" && ev.key !== "F") return;
+            if (ev.metaKey || ev.ctrlKey || ev.altKey || ev.defaultPrevented) return;
+            var t = ev.target;
+            if (t && (t.isContentEditable || /^(INPUT|TEXTAREA|SELECT)$/.test(t.tagName))) return;
+            if (document.querySelector("dialog[open]")) return;
+            if (body.classList.contains("dash-wall")) leave(); else enter();
+        });
+        if (kiosk) on();
+    }
+
     // "Updated 10:42" follows the cells' own loads (initial, auto-refresh,
     // or the Refresh button, which re-fires every cell's hx-trigger).
     function freshness() {
@@ -881,6 +1200,8 @@
         document.body.addEventListener("htmx:afterSwap", function (ev) {
             if (ev.target.classList && ev.target.classList.contains("dash-cell-body")) {
                 stamp.textContent = "Updated " + fmt();
+                // The wall screen's strip says it too.
+                document.querySelectorAll("[data-dash-updated]").forEach(function (n) { n.textContent = stamp.textContent; });
             }
         });
         if (btn) btn.addEventListener("click", function () {
@@ -977,8 +1298,10 @@
     onReady(function () {
         listFilters();
         freshness();
+        headerMenu();
         periodInPlace();
         var grid = initGrid();
+        wallScreen(grid);
         initEditor(grid);
         cardMenu(cardEditor());
     });

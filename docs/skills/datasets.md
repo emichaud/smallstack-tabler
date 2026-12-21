@@ -39,6 +39,14 @@ Key + flags reference:
 | `search_labels` | For a link column past the 100-row dropdown ceiling, the linked model's fields its label is made of (`{"depot": ["name"]}`), to narrow the type-to-find search in the database; a match is always checked against the label itself |
 | `per_user` | Whether the rows depend on who asks. Unset, it is assumed for any dataset whose function takes `request`; declare `per_user=False` when the rows are the same for everyone who may read them |
 
+> **The function's shape is read once.** What a dataset *is* (its model, the `.values()` keys it
+> selects, its annotations and their types) is learned by calling the function once with no request
+> and kept for the life of the process (`Dataset._shape`). Rows always come from a fresh call, with
+> the viewer's request. So the function may narrow rows by `request.user` and use its own "now",
+> but must return the same *kind* of queryset for everyone: the same model, `.values()` and
+> annotations. A heavy function (many annotated columns) is then built once per read, not dozens
+> of times per card.
+
 > **`filterable` (declaration) vs `filters` (runtime) — two different things.** `@dataset(filterable=["status"])` says *which* columns may be filtered. `ds.rows(filters={"status": "open"})` passes the *active* filter values. The runtime `filters=` on `rows()/series()/scalar()` keeps its name.
 
 ## Naming — `dataset` is reserved
@@ -444,6 +452,13 @@ measures   = [c for c in sch["columns"] if c["role"] == "measure"]     # values 
 
 Disable a chart type in the UI when the dataset lacks the roles it needs (e.g. grey out bar charts if `measures` is empty) — you know that *before* fetching a single row.
 
+An integer, float or decimal column is a `measure` by default. One that is a category, not a
+quantity (a pod, store or floor number, a fiscal year, a region code), goes in
+`@dataset(dimensions=["pod"])`: its role is `dimension`, so builders group by it and don't offer
+it as a measure, and its type stays a number, so `pod__gte` and the number filters still apply.
+Don't declare it `"string"` for the same effect: that is `datasets.W003`. A `dimensions=` entry
+that names no number column is `datasets.W004`.
+
 ### Trick 2 — build filter widgets straight from `filters`
 
 Don't infer widgets. `schema()["filters"]` already tells you the control to render:
@@ -535,6 +550,7 @@ also for a case or whitespace variant (`"Integer"`,
 A real type that contradicts the field it reads (`("est_cost", "date")` over a
 `FloatField` annotation, `("team_name", "integer")` over a `CharField`) is
 `datasets.W003`: the type rules follow the declaration, so a filter on it misreads.
+A number declared `"string"` only to group by it belongs in `dimensions=` (see *Trick 1*).
 Numbers may be declared as each other, and an FK as `integer`.
 
 Every operation works on a computed dataset: `list_datasets()`, `schema()`, `series()`, `scalar()`, and `rows()`.

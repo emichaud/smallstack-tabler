@@ -13,7 +13,7 @@ drill-down, its name, and the live preview. Two places draw it:
 In the dialog the preview is inert: a tap on its number would open the rows
 modal underneath.
 {% endcomment %}
-{% component_builder_data request.user form.instance as builder %}
+{% component_builder_data request.user form.instance dashboard cb_cell_id as builder %}
 {{ builder|json_script:"cb-data" }}
 <form method="POST" class="crud-form{% if cb_mode != "page" %} cb-in-dialog{% endif %}" id="cb-form" novalidate{% if cb_action %} action="{{ cb_action }}"{% endif %}
       data-preview-url="{% url 'dashboards_api_card_preview' %}"
@@ -22,6 +22,8 @@ modal underneath.
       data-preview-rows-url="{% url 'dashboards_preview_rows' %}"
       data-api-preview-rows-url="{% url 'dashboards_api_preview_rows' %}">
     {% csrf_token %}
+    {% comment %}Says this is the builder, which has no field for a publish its card can't send: not sending one isn't clearing it (ComponentForm.clean_options, G1-7/G2-2).{% endcomment %}
+    <input type="hidden" name="builder" value="1">
     {% include "dashboards/includes/opened_input.html" %}
     {% if card_version %}<input type="hidden" name="card_version" value="{{ card_version }}">{% endif %}
     {% if form.non_field_errors %}<div class="crud-form-errors" role="alert">{% for e in form.non_field_errors %}<p class="crud-error">{{ e }}</p>{% endfor %}</div>{% endif %}
@@ -169,7 +171,6 @@ modal underneath.
                 <div class="card-header"><h2><span class="mf-step" id="cb-options-step">3</span>What it shows</h2></div>
                 <div class="card-body">
                     <div id="cb-options" class="cb-options"></div>
-                    <p class="mb-help" id="cb-no-options" hidden style="margin: 0;">This design has nothing else to set.</p>
                     {% for e in form.options.errors %}<p class="crud-error">{{ e }}</p>{% endfor %}
                 </div>
             </div>
@@ -216,6 +217,11 @@ modal underneath.
                         <label for="{{ form.name.id_for_label }}">Title <span class="dash-muted">(optional)</span></label>
                         {{ form.name }}
                         <p class="mb-help">Shown on the card. Leave it blank to use the metric's name, or the dataset's.</p>
+                    </div>
+                    <div class="mb-field">
+                        <label for="{{ form.description.id_for_label }}">About this card <span class="dash-muted">(optional)</span></label>
+                        {{ form.description }}
+                        <p class="mb-help">What it counts and how to read it, shown behind an <strong>ⓘ</strong> on the card. Left blank, the ⓘ shows its metric's description, if it has one.</p>
                     </div>
                     <input type="hidden" name="visibility" value="{{ cb_visibility }}">
                     {% else %}

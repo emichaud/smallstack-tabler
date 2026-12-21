@@ -17,7 +17,7 @@ you.
 > canonical AI pattern is built in: an agent calls the `request_approval` MCP
 > tool, then polls `get_approval` until a human decides.
 
-State machine: `pending → approved | rejected | canceled | expired`. Every
+State machine: `pending → approved | rejected | canceled | expired | stale`. Every
 transition is race-safe (conditional UPDATE, single winner), audited, and fires
 the same fan-out.
 
@@ -43,13 +43,18 @@ def on_publish_decision(req):
     # rejected / expired / canceled: stays inactive — app-owned semantics
 ```
 
-> **The callback fires for `expired` and `canceled` too**, not just
+> **The callback fires for `expired`, `canceled` and `stale` too**, not just
 > approve/reject. If your kind arms something at request time, disarm it on
 > every non-approved status. `on_decision` also accepts a dotted path string
 > (`"apps.calendar.approvals.on_publish_decision"`) when import order is tricky.
 
 Other `@approval_kind` kwargs: `description`, `can_decide=fn(user, req)`
-(eligibility hook — **narrows only**, see below), `can_cancel=fn(user, req)`
+(eligibility hook — **narrows only**, see below), `decide_refusal=fn(user, req) -> str`
+(why `can_decide` refused, in words the person can act on: the request page
+and the embedded `{% approval_card %}` show it where the Decide buttons would
+be (a kind without the hook keeps the card as it was), and the web, REST and MCP decide
+return it instead of "not eligible"; never name what the person can't read;
+`permissions.decide_refusal(user, req)` reads it), `can_cancel=fn(user, req)`
 (narrows who may withdraw a pending request, ANDed with the default and
 failing closed; `access.review_remove` uses it so the account being removed
 can't cancel its own removal), `view_permission="app.codename"` (or a tuple, any one of them: the
@@ -155,11 +160,23 @@ the people who could decide it.
 
 | Kind | Filed by | Decided by | Expires | On approve |
 |---|---|---|---|---|
-| `access.membership` | the MCP tool `access_request_membership` | staff holding `accounts.change_user` (and every permission the group grants, to add), never the account itself | 3 days | `set_membership` in the approver's name |
+| `access.membership` | the MCP tool `access_request_membership` | staff holding `accounts.view_user` and `accounts.change_user` (and every permission the group grants, to add), never the account itself | 3 days | `set_membership` in the approver's name |
 | `access.review_remove` | an attester deciding *remove* on an access review | staff holding `accounts.change_user`, never the account itself | 14 days | the account is deactivated in the approver's name (tokens revoked, sessions ended) |
 
-Both are seen only by staff holding `accounts.view_user` or `change_user`, and
-canceled only by their requester or someone who could decide them.
+Besides their requester (and any assignee), an `access.membership` request is
+seen only by staff holding `accounts.view_user` (it says who joins which
+group); an `access.review_remove` by staff holding `accounts.view_user` or
+`change_user`. Both are canceled only by their requester or someone who could
+decide them. The view rule holds on every read surface, since they all go
+through `permissions.viewable_requests` / `can_view`: the console list, its
+filters and counts, the request page, the embedded card, REST, MCP, search, the
+approvals dataset and the dashboard widget. In-app notices already sent to
+someone who may no longer see one were redacted by migration `access 0011`
+(one-way). Webhook events about a request of a kind with a `view_permission`
+carry only `{id, kind, status, timestamps, "restricted": true}`
+(`ApprovalRequestCRUDView.webhook_payload_data`), since any staff account can
+register an endpoint and read the deliveries pages; deliveries stored before
+were cut the same way by migration `smallstack_approvals 0003` (one-way).
 
 **Deactivating an account (`is_active=False`) removes approval authority
 everywhere, immediately.** This is enforced twice on purpose, because approvals
@@ -180,6 +197,18 @@ by `POST /api/auth/token/` carries `access_level=""`, which means "whatever this
 user is" — it is ranked from the account (`staff` when `is_staff`, else `auth`),
 never as read-only. A token explicitly minted `readonly` still cannot write on
 any surface.
+
+**Deciding in the chat (MCP Apps).** `review_approvals` lists the pending
+requests the caller may decide (or one, by `id`). In a host that supports the
+MCP Apps extension (Claude, ChatGPT, VS Code…) its result shows as an
+interactive card (`ui://smallstack/approvals/review`, built from
+`apps/approvals/mcp_app/review.{css,js}`), and its Approve / Reject buttons call
+`decide_approval` through the host. Other hosts get the same list as text. The
+card is UX, not a gate: the decision goes through `services.decide` like every
+other surface. Because self-approval is refused, the card serves the **decider**,
+not the person whose agent filed the request. The plumbing is generic: any tool
+can link a view with `@tool(..., meta=ui_meta(uri))` plus
+`register_ui_resource(uri, …)` from `apps.mcp.server`.
 
 ## 4. What a decision fans out
 
@@ -330,6 +359,33 @@ ApprovalRequest.objects.actionable()  # pending minus overdue — what a human c
 queue's "Pending" stat card and `services.pending_for()` all use it, which is why
 the widget and the queue no longer disagree before a sweep runs.
 
+## 6½. A changed target makes an approval stale
+
+An approval is a decision about one state of its target. Filing records a
+fingerprint of the target (`target_fingerprint`, a SHA-256 of the stored row);
+when someone **approves**, the target is compared first. If it changed or was
+deleted since filing, the request becomes **`stale`** instead of approved:
+nothing is applied, the callback runs with `req.status == "stale"`, the reason
+is the request's `decision_note` ("… changed after this request was filed …
+File a new request"), and the approver gets `TargetChanged` (a `NotPending`:
+409 on REST, `conflict` over MCP, a message on the page). Stale is recorded with
+no actor, like expiry. **Rejecting** a changed target still rejects (it changes
+nothing). The request page and `{% approval_card %}` warn *before* anyone
+decides ("Changed since it was filed").
+
+What counts as a change, per kind (`fingerprint=` on `@approval_kind` /
+`ApprovalKind`):
+
+| `fingerprint=` | Compared |
+|---|---|
+| `None` (default) | every stored field except `auto_now`/`auto_now_add` timestamps, and on an account `last_login`/`password` (a sign-in rewrites both) |
+| `fn(target) -> data` | the JSON-able data it returns (`lambda doc: {"body": doc.body, "status": doc.status}`) — what your decision depends on |
+| `False` | nothing (the shipped `access.*` kinds: their `check_approve` reads the account live) |
+
+A fingerprint function that raises at decision time counts as a change (fails
+closed). Narrow it when the target carries bookkeeping that moves on its own (a
+counter, a last-seen time), or every request on it would go stale.
+
 ## Settings (`config/settings/smallstack.py`)
 
 | Setting | Default | Meaning |
@@ -375,11 +431,13 @@ apps/approvals/
   models.py         # ApprovalRequest (status machine, target pointer)
   permissions.py    # can_view / viewable_requests / can_decide / can_cancel
   services.py       # request_approval, decide/approve/reject/cancel, mark_expired
+  fingerprint.py    # the target fingerprint, and when an approval goes stale
   signals.py        # approval_requested / approval_decided (on-commit)
   receivers.py      # signal → in-app notification + email task
   views.py          # ApprovalRequestCRUDView + decide/cancel POSTs
   api.py            # POST create/ + {id}/decide/ (+ OpenAPI)
-  mcp_tools.py      # request_approval + decide_approval
+  mcp_tools.py      # request_approval + decide_approval + review_approvals (MCP App)
+  mcp_app/          # the review card's CSS + JS (served inline via resources/read)
   resolvers.py      # target / assignees resolution shared by REST + MCP
   monitors.py       # status monitor: email backlog + unswept expiry backlog
   emails.py / tasks.py / dashboard_widgets.py

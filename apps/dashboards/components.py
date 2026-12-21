@@ -39,6 +39,7 @@ from __future__ import annotations
 
 import logging
 import re
+from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Callable, Optional
 
@@ -77,14 +78,17 @@ _CELL_KEYS = {
     "h",
     "metric",
     "title",
+    "about",
     "options",
     "use_period",
     "component",
     "name",
     *SOURCE_KEYS,
 }
+#: The most a card's or a dashboard's help text (``about``) holds.
+MAX_ABOUT = 1000
 #: What a placement of a saved component may set itself; the rest comes from the component.
-_PLACEMENT_KEYS = {"id", "x", "y", "w", "h", "title", "use_period"}
+_PLACEMENT_KEYS = {"id", "x", "y", "w", "h", "title", "about", "use_period"}
 
 
 #: The shared card styling (``options.style``) a ``stylable`` card type
@@ -243,7 +247,7 @@ def cell_title(cell: dict[str, Any]) -> str:
     return str(cell.get("title") or cell.get("name") or "")
 
 
-_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,40}$")
+_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,40}\Z")  # \Z: "$" lets a trailing newline through
 
 
 @dataclass
@@ -325,6 +329,11 @@ class ComponentType:
     #: ``data-day`` as a one-day range on the field ``date`` (cards.js), which a
     #: listening card maps to its own date column — its period column by default.
     publishes: bool = False
+    #: For a drillable data card: its clicks pick a slice (a group, a bar, a
+    #: bucket — a rows link carrying ``narrow``), so it can send them to linked
+    #: cards. False for one whose only click opens all its rows (one number, a
+    #: table), which would have nothing to send. See :func:`can_publish`.
+    sends_slices: bool = True
     #: Boils down to one number, so it may draw a saved metric (the only
     #: designs that may: a metric is one value, a chart needs the rows), and a
     #: saved card of this type over a metric can be a goal (``goals.py``); the
@@ -338,6 +347,12 @@ class ComponentType:
     #: Called only for a card its viewer may read. ``None``: the entry has no
     #: values beyond the cell's definition (a one-number design has ``result``).
     values: Optional[Callable[[dict[str, Any], CellContext], dict[str, Any]]] = None
+    #: Whether a card's menu offers **Download data** (CSV of ``values``) to
+    #: this viewer: ``(cell, user) -> bool``, asked as the dashboard page is
+    #: built, so keep it cheap (no query). ``None``: any type with a ``values``
+    #: hook or one number offers it. The info card answers whether its widget
+    #: has rows and the viewer may see the widget.
+    downloadable: Optional[Callable[[dict[str, Any], Any], bool]] = None
 
 
 _TYPES: dict[str, ComponentType] = {}
@@ -388,20 +403,41 @@ def describe_types(user: Any = None) -> list[dict[str, Any]]:
             "style_settings": list(ct.style_settings) or [spec["name"] for spec in CARD_STYLE],
             "drillable": ct.drillable,
             "shows_rows": ct.shows_rows,
-            "publishes": ct.publishes or (ct.needs_metric and ct.drillable),
+            "publishes": can_publish(ct),
             "single_value": ct.single_value,
         }
         for ct in component_types()
     ]
 
 
-def component_media() -> dict[str, list[str]]:
+def component_media(cells: Optional[Iterable[Any]] = None) -> dict[str, list[str]]:
     """Every registered card type's static files, then every widget's
     (``DashboardWidget.media``), de-duplicated, in registration order — what
-    ``{% component_media %}`` writes out."""
+    ``{% component_media %}`` writes out. With *cells*, only what those cells
+    draw needs, so a page doesn't block on the CSS of card types it never
+    shows. A widget cell that doesn't say which widget it is brings every
+    widget's files: when unsure, load more, never less."""
+    types: Optional[set[str]] = None
+    widgets: Optional[set[str]] = None
+    if cells is not None:
+        types, widgets = set(), set()
+        for cell in cells:
+            if not isinstance(cell, Mapping):
+                continue
+            types.add(str(cell.get("type", "")))
+            if cell.get("type") == "widget" and widgets is not None:
+                key = (cell.get("options") or {}).get("widget")
+                if key:
+                    widgets.add(str(key))
+                else:
+                    widgets = None
     out: dict[str, list[str]] = {"css": [], "js": []}
-    sources = [ct.media for ct in component_types()]
-    sources += [getattr(w, "media", None) or {} for _k, w, _i in available_widgets()]
+    sources = [ct.media for ct in component_types() if types is None or ct.key in types]
+    sources += [
+        getattr(w, "media", None) or {}
+        for k, w, _i in available_widgets()
+        if (types is None or "widget" in types) and (widgets is None or k in widgets)
+    ]
     for media in sources:
         for kind in ("css", "js"):
             for path in media.get(kind, []):
@@ -499,7 +535,8 @@ def _expand_components(raw: list[Any], owner_id: Any, problems: list[str]) -> li
             out.append(None)
         else:
             placed = {k: v for k, v in cell.items() if k in _PLACEMENT_KEYS}
-            out.append({**comp.as_cell(), **placed, "component": comp.key, "name": comp.name})
+            # A publish the saved card can't send (stored before that rule) isn't placed (G1-3).
+            out.append({**drop_inert_publish(comp.as_cell()), **placed, "component": comp.key, "name": comp.name})
     return out
 
 
@@ -592,16 +629,29 @@ def normalize_layout(raw: Any, *, owner_id: Any = None) -> tuple[list[dict[str, 
                 problems.append(f"{where}.title: text, at most 120 characters")
             else:
                 c["title"] = title
+        about = cell.get("about")
+        if about not in (None, ""):
+            # What the card means, behind an ⓘ by its menu (the card's own; else its
+            # saved card's or metric's description). Text, shown as text.
+            if not isinstance(about, str) or len(about) > MAX_ABOUT:
+                problems.append(f"{where}.about: text, at most {MAX_ABOUT} characters")
+            elif about.strip():
+                c["about"] = about.strip()
         if "use_period" in cell:
             if not isinstance(cell["use_period"], bool):
                 problems.append(f"{where}.use_period: true or false")
             elif cell["use_period"] is False:
                 c["use_period"] = False
 
-        options = cell.get("options") or {}
-        if not isinstance(options, dict):
+        options = cell.get("options")
+        if options is None:
+            options = {}
+        elif not isinstance(options, dict):  # "", [] too: never taken as "no options" (G7-3)
             problems.append(f"{where}.options: expected an object")
             options = {}
+        # An option set to null is removed, never stored as null (G2-2), as
+        # update_card's merge does.
+        options = {k: v for k, v in options.items() if v is not None}
         c["options"] = options
         problems.extend(f"{where}.options: {p}" for p in _unknown_option_problems(ct, options))
 
@@ -632,7 +682,9 @@ def normalize_layout(raw: Any, *, owner_id: Any = None) -> tuple[list[dict[str, 
                 # dataset's columns (the card saved, then drew "no access").
                 problems.append(f"{where}.dataset: No dataset named {cell['dataset']!r} is registered.")
             elif cell.get("dataset"):
-                source, source_problems = _source_problems(cell)
+                # With its options as checked above: a non-object crashed the
+                # source check (G7-3).
+                source, source_problems = _source_problems({**cell, "options": options})
                 problems.extend(f"{where}.{p}" for p in source_problems)
                 if source is not None:
                     c["dataset"] = source.dataset
@@ -656,6 +708,13 @@ def normalize_layout(raw: Any, *, owner_id: Any = None) -> tuple[list[dict[str, 
         if ct.validate is not None:
             problems.extend(f"{where}.options: {p}" for p in ct.validate(c))
         problems.extend(f"{where}.options.{p}" for p in link_problems(ct, options, source))
+        if "more" in options:
+            more, more_problems = clean_more_link(options["more"])
+            problems.extend(f"{where}.options.more{p}" for p in more_problems)
+            if more is None:
+                options.pop("more")
+            else:
+                options["more"] = more
         if ct.drillable:
             if "drilldown" in options:
                 from .metrics import validate_drilldown
@@ -695,7 +754,7 @@ def problems_by_cell(raw: Any, problems: list[str], *, keep_original: bool = Fal
         if match:
             n = int(match.group(1))
             cell = cells[n] if n < len(cells) else None
-            cell_id = cell.get("id") if isinstance(cell, dict) else None
+            cell_id = cell_key(cell)
             text = "card" + problem[match.end() :]
         found.append((cell_id, text, problem))
     if keep_original:
@@ -742,36 +801,271 @@ def _overlap_problems(cells: list[dict[str, Any]]) -> list[str]:
 # mapped and checked against the card's own dataset, so it can't widen what the
 # card shows or reach a column the card's data doesn't have.
 
-CHANNEL_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,39}$")
+#: The whole name: ``\Z``, since ``$`` also matches before a trailing newline (T2-4).
+CHANNEL_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,39}\Z")
 
 
-def link_warnings(layout: Any) -> list[str]:
+def link_warnings(layout: Any, *, shown: Optional[set[str]] = None) -> list[str]:
     """Channels with one end on this dashboard: a card publishing to a channel
     no card listens to, or listening to one no card publishes. Saved as is (a
     layout is built a card at a time), but said: a typo in a channel name
-    otherwise breaks the click with no sign."""
+    otherwise breaks the click with no sign. *shown* as for :func:`link_gaps`:
+    a reader is told only of the cards they can read (T2-7)."""
+    out = []
+    for gap in link_gaps(layout, shown=shown):
+        verb = "publish" if gap["sends"] else "listen"
+        if len(gap["names"]) == 1:  # "a publishes", "a, b publish" (T2-8)
+            verb += "es" if gap["sends"] else "s"
+        other = "listens" if gap["sends"] else "publishes"
+        out.append(f"{', '.join(gap['names'])} {verb} to {gap['channel']!r}, which no card {other} to")
+    return out
+
+
+def sent_channel(cell: Any) -> str:
+    """The channel *cell*'s clicks are sent to: its ``options.publish``, when
+    its type can send (:func:`can_publish`). A publish stored on a card that
+    can't — a single stat, gauge or table saved before that rule, or one an
+    app default still ships — is inert: no click sends on it and it is no end
+    of a channel; the card's next design change drops it (T4-2, T2-6)."""
+    if not isinstance(cell, dict):
+        return ""
+    publish = (cell.get("options") or {}).get("publish") if isinstance(cell.get("options"), dict) else None
+    if not isinstance(publish, str) or not publish:
+        return ""
+    ct = get_component_type(str(cell.get("type", "")))
+    return publish if ct is not None and can_publish(ct) else ""
+
+
+def heard_channel(cell: Any) -> str:
+    """The channel *cell* listens to (``options.listen.channel``), or ""."""
+    options = cell.get("options") if isinstance(cell, dict) else None
+    listen = options.get("listen") if isinstance(options, dict) else None
+    channel = listen.get("channel") if isinstance(listen, dict) else None
+    return channel if isinstance(channel, str) else ""
+
+
+def cell_key(cell: Any) -> Any:
+    """*cell*'s ``id`` for looking it up, or None when it has none or it can't
+    be one: an object or a list sent as an id crashed the lookups that run
+    before ``normalize_layout`` refuses it (G9-1)."""
+    cell_id = cell.get("id") if isinstance(cell, dict) else None
+    return cell_id if isinstance(cell_id, (str, int, float)) else None
+
+
+def without_defaults(kind: str, options: Any) -> Any:
+    """*options* without the keys set to their type's default
+    (``options_schema``): what a card draws the same with or without. The
+    builder fills a type's defaults in (a table's ``rows`` 10, ``totals``
+    false), so comparing what a save changed must read them alike (G11-1)."""
+    ct = get_component_type(str(kind))
+    if ct is None or not isinstance(options, dict):
+        return options
+    defaults = {s["name"]: s["default"] for s in ct.options_schema if "default" in s}
+    return {k: v for k, v in options.items() if not (k in defaults and v == defaults[k])}
+
+
+def drop_inert_publish(cell: Any) -> Any:
+    """*cell* without a ``publish`` its type can't send (:func:`sent_channel`):
+    the copy a duplicate or a placed saved card takes (G1-2, G1-3). Returns
+    *cell*, or a copy without it."""
+    if not isinstance(cell, dict) or not isinstance(cell.get("options"), dict):
+        return cell
+    if cell["options"].get("publish") in (None, "") or sent_channel(cell):
+        return cell
+    return {**cell, "options": {k: v for k, v in cell["options"].items() if k != "publish"}}
+
+
+def card_name(cell: Any) -> str:
+    """What a card is called wherever it's named (the arrange list, warnings,
+    the builder's channel suggestions): its title, a saved card's name, or for
+    an untitled card its design and id, "Pie chart (p1)" — the id is what an
+    agent addresses it by (T2-8)."""
+    if not isinstance(cell, dict):
+        return "A card"
+    if cell.get("title") or cell.get("name"):
+        return str(cell.get("title") or cell.get("name"))
+    ct = get_component_type(str(cell.get("type", "")))
+    label, cell_id = (ct.label if ct else ""), cell.get("id")
+    if label and cell_id:
+        return f"{label} ({cell_id})"
+    return str(label or cell_id or "A card")
+
+
+def drop_carried_publish(cell: Any, stored: Any) -> Any:
+    """*cell* without the ``publish`` it carries over from *stored* (the same
+    card as saved) when its type can't send: a card stored with one before
+    the rule, or a sending design switched to one that can't, is edited
+    without a refusal over a field the builder no longer shows. A publish the
+    write adds, or a channel it changes, is left for :func:`link_problems`
+    to refuse. Returns *cell*, or a copy without it."""
+    if not isinstance(cell, dict) or not isinstance(stored, dict):
+        return cell
+    options, before = cell.get("options"), stored.get("options")
+    if not isinstance(options, dict) or not isinstance(before, dict):
+        return cell
+    publish = options.get("publish")
+    if publish in (None, "") or publish != before.get("publish"):
+        return cell
+    ct = get_component_type(str(cell.get("type", "")))
+    if ct is None or can_publish(ct):
+        return cell
+    return {**cell, "options": {k: v for k, v in options.items() if k != "publish"}}
+
+
+def link_gaps(layout: Any, *, shown: Optional[set[str]] = None) -> list[dict[str, Any]]:
+    """The one-ended channels :func:`link_warnings` words, as data:
+    ``[{"channel", "names", "sends"}]`` (``sends``: the cards named send on it,
+    and nothing listens). With *shown* (the ids of the cards a reader sees),
+    every card still counts as an end but only those are named, and a gap
+    between cards they can't see is left out."""
     published: dict[str, list[str]] = {}
     heard: dict[str, list[str]] = {}
     for cell in layout or []:
         if not isinstance(cell, dict):
             continue
-        options = cell.get("options") or {}
-        name = str(cell.get("title") or cell.get("id") or "a card")
-        if isinstance(options.get("publish"), str) and options["publish"]:
-            published.setdefault(options["publish"], []).append(name)
-        listen = options.get("listen")
-        if isinstance(listen, dict) and isinstance(listen.get("channel"), str):
-            heard.setdefault(listen["channel"], []).append(name)
-    out = [
-        f"{', '.join(who)} publishes to {ch!r}, which no card listens to"
-        for ch, who in published.items()
-        if ch not in heard
+        named = shown is None or str(cell.get("id")) in shown
+        name = card_name(cell)
+        if sent_channel(cell):
+            published.setdefault(sent_channel(cell), []).extend([name] if named else [])
+        if heard_channel(cell):
+            heard.setdefault(heard_channel(cell), []).extend([name] if named else [])
+    out = [{"channel": ch, "names": who, "sends": True} for ch, who in published.items() if ch not in heard and who]
+    out += [{"channel": ch, "names": who, "sends": False} for ch, who in heard.items() if ch not in published and who]
+    return out
+
+
+def can_publish(ct: ComponentType) -> bool:
+    """Whether a card of this type can send its clicks to linked cards
+    (``options.publish``): a day-sending card (a calendar), or a drillable data
+    card whose clicks pick a slice."""
+    return ct.publishes or (ct.needs_metric and ct.drillable and ct.sends_slices)
+
+
+def sent_column(cell: dict[str, Any], ct: Optional[ComponentType], source: Optional["Metric"]) -> str:
+    """The column a sending card's clicks narrow on, so a listener can be
+    matched to it: ``date`` for a card that sends days, the group-by
+    (``options.dimension``) for a grouping card, else the period column its
+    buckets are read over (a trend). "" when it can't be told."""
+    if ct is not None and ct.publishes and not ct.needs_metric:
+        return "date"
+    options = cell.get("options") or {}
+    if isinstance(options.get("dimension"), str) and options["dimension"]:
+        return options["dimension"]
+    return source.period_field if source is not None and source.period_field else ""
+
+
+def channel_directory(cards: Iterable[tuple[str, dict[str, Any], bool]]) -> list[dict[str, Any]]:
+    """Every channel the given cards use, for the builder's suggestions and its
+    checks: ``[{"channel", "senders": [{"name", "column", "here", "id"?, "also"?}],
+    "listeners": [{"name", "here", "id"?, "map"?}]}]``. *cards* are ``(name, cell, here)``,
+    *here* for a card on the dashboard being edited (``id``: its cell id there);
+    the same card named twice
+    (a saved card and its placements) is listed once, here winning. A sender is
+    a card that can send (:func:`sent_channel`). ``map``: a listener's column
+    match, as stored. ``also``: the columns a card
+    that listens and sends passes on besides its own, the slice it was sent
+    (its senders' columns, after its map), so a card listening to it can be
+    checked against all of them (T2-3)."""
+    from .models import Metric
+
+    cards = list(cards)
+    keys = {c.get("metric") for _, c, _ in cards if isinstance(c.get("metric"), str) and c.get("metric")}
+    metrics = {m.key: m for m in Metric.objects.filter(key__in=keys)} if keys else {}
+    found: dict[str, dict[str, dict[tuple[str, str], dict[str, Any]]]] = {}
+    # Per channel, its senders: (row, the channel it listens to, its map).
+    feeds: dict[str, list[tuple[dict[str, Any], str, dict[str, Any]]]] = {}
+
+    def note(channel: str, end: str, name: str, column: str, cell: dict[str, Any], here: bool) -> dict[str, Any]:
+        rows = found.setdefault(channel, {"senders": {}, "listeners": {}})[end]
+        extra = {"column": column} if end == "senders" else {}
+        row = rows.setdefault((name, column), {"name": name, "here": here, **extra})
+        row["here"] = row["here"] or here
+        if here and cell_key(cell) is not None:
+            row["id"] = str(cell_key(cell))
+        return row
+
+    for name, cell, here in cards:
+        publish, heard = sent_channel(cell), heard_channel(cell)
+        mapping = ((cell.get("options") or {}).get("listen") or {}).get("map") if heard else None
+        mapping = mapping if isinstance(mapping, dict) else {}
+        if publish:
+            ct = get_component_type(str(cell.get("type", "")))
+            source = cell_source(cell, metrics=metrics) if ct is not None and ct.needs_metric else None
+            row = note(publish, "senders", name, sent_column(cell, ct, source), cell, here)
+            if heard:
+                feeds.setdefault(publish, []).append((row, heard, mapping))
+        if heard:
+            row = note(heard, "listeners", name, "", cell, here)
+            if mapping:
+                row["map"] = mapping
+
+    def passed_on(channel: str, seen: frozenset[str]) -> set[str]:
+        """Every column a click on *channel* can carry: its senders' own, and
+        what each chained sender passes on."""
+        out: set[str] = set()
+        for row in found.get(channel, {}).get("senders", {}).values():
+            if row["column"]:
+                out.add(row["column"])
+        for row, heard, mapping in feeds.get(channel, []):
+            if heard not in seen:
+                out |= {mapping.get(c, c) for c in passed_on(heard, seen | {heard})}
+        return out
+
+    for channel, chained in feeds.items():
+        for row, heard, mapping in chained:
+            also = {mapping.get(c, c) for c in passed_on(heard, frozenset({channel, heard}))} - {row["column"], ""}
+            if also:
+                row["also"] = sorted(also)
+
+    def ordered(rows: dict[tuple[str, str], dict[str, Any]]) -> list[dict[str, Any]]:
+        return sorted(rows.values(), key=lambda r: (not r["here"], r["name"].lower()))
+
+    return [
+        {"channel": ch, "senders": ordered(ends["senders"]), "listeners": ordered(ends["listeners"])}
+        for ch, ends in sorted(found.items())
     ]
-    out += [
-        f"{', '.join(who)} listens to {ch!r}, which no card publishes to"
-        for ch, who in heard.items()
-        if ch not in published
-    ]
+
+
+def channel_name(text: str) -> str:
+    """*text* (a column name) as a channel name :data:`CHANNEL_RE` takes, or "":
+    what *Send clicks to* starts from, so a pie split by ``method`` sends on
+    ``method`` and a listener over the same data needs no column match."""
+    name = re.sub(r"[^a-z0-9_-]+", "-", str(text).lower()).strip("-_")[:40].strip("-_")
+    return name if CHANNEL_RE.match(name) else ""
+
+
+def idle_senders(layout: Any, *, shown: Optional[set[str]] = None, skip: str = "") -> list[dict[str, Any]]:
+    """The cards on a dashboard that could send their clicks but don't yet:
+    ``[{"id", "name", "column", "channel"}]``, *channel* the name sending would
+    take (:func:`channel_name` of its column, made unique among the channels
+    already on the dashboard). What *Listen to* offers to switch on: picking one
+    sets the sender's ``publish`` too. A saved card's placement is left out (its
+    options are the saved card's, edited there), and so is *skip* (the card
+    being edited) and any card not in *shown* (the ids a reader may read)."""
+    from .models import Metric
+
+    cells = [c for c in layout or [] if isinstance(c, dict)]
+    taken = {ch for c in cells for ch in (sent_channel(c), heard_channel(c)) if ch}
+    keys = {c.get("metric") for c in cells if isinstance(c.get("metric"), str) and c.get("metric")}
+    metrics = {m.key: m for m in Metric.objects.filter(key__in=keys)} if keys else {}
+    out = []
+    for cell in cells:
+        cell_id = cell_key(cell)
+        if cell_id is None or str(cell_id) == skip or cell.get("component") or sent_channel(cell):
+            continue
+        if shown is not None and str(cell_id) not in shown:
+            continue
+        ct = get_component_type(str(cell.get("type", "")))
+        if ct is None or not can_publish(ct):
+            continue
+        source = cell_source(cell, metrics=metrics) if ct.needs_metric else None
+        column = sent_column(cell, ct, source)
+        base = channel_name(column) or "clicks"
+        channel, n = base, 2
+        while channel in taken:
+            channel, n = f"{base[:37]}-{n}", n + 1
+        taken.add(channel)
+        out.append({"id": str(cell_id), "name": card_name(cell), "column": column, "channel": channel})
     return out
 
 
@@ -788,8 +1082,8 @@ def link_problems(ct: ComponentType, options: dict[str, Any], source: Optional["
     if publish not in (None, ""):
         if not isinstance(publish, str) or not CHANNEL_RE.match(publish):
             problems.append("publish: a channel name — lower-case letters, digits, - or _, up to 40")
-        elif not (ct.publishes or ct.drillable):
-            problems.append(f"publish: a {ct.label} card has nothing to click")
+        elif not can_publish(ct):
+            problems.append(f"publish: a {ct.label} card's clicks open its rows, so it has nothing to send")
     if listen not in (None, "", {}):
         if not isinstance(listen, dict) or not isinstance(listen.get("channel"), str):
             return [*problems, 'listen: {"channel": "<name>", "map"?: {"their_column": "my_column"}}']
@@ -806,13 +1100,18 @@ def link_problems(ct: ComponentType, options: dict[str, Any], source: Optional["
         if not well_formed:
             problems.append('listen.map: {"their_column": "my_column"}')
         elif source is not None:
-            columns = _dataset_columns(source)
-            if columns is not None:
-                problems.extend(
-                    f"listen.map: {theirs!r} → {mine!r}: this card's data has no column {mine!r}"
-                    for theirs, mine in mapping.items()
-                    if mine not in columns
-                )
+            columns = _dataset_columns(source) or []
+            found = _dataset_filters(source)
+            filters: set[str] = found if found is not None else set()
+            for theirs, mine in mapping.items() if found is not None else ():
+                if mine not in columns and mine not in filters:
+                    problems.append(f"listen.map: {theirs!r} → {mine!r}: this card's data has no column {mine!r}")
+                elif mine not in filters:
+                    # The slice lands as a filter on it (listened_narrow), so it must be one (T2-5).
+                    problems.append(
+                        f"listen.map: {theirs!r} → {mine!r}: this card's data can't filter {mine!r}; "
+                        f"match it to one of {', '.join(sorted(filters))}"
+                    )
     return problems
 
 
@@ -874,6 +1173,15 @@ def _dataset_columns(metric: "Metric") -> Optional[list[str]]:
     return ds.column_names() if ds is not None else None
 
 
+def _dataset_filters(metric: "Metric") -> Optional[set[str]]:
+    """The names a filter on *metric*'s dataset may use: where a slice sent to
+    a listening card can land."""
+    from apps.datasets.core import get_dataset
+
+    ds = get_dataset(metric.dataset)
+    return set(ds.filter_column_types()) if ds is not None else None
+
+
 def inline_source(cell: dict[str, Any], *, name: str = "") -> Optional["Metric"]:
     """The card's own dataset definition as an UNSAVED ``Metric`` (no pk, no
     key): what every build, trend and drill-down evaluates, so a card that
@@ -889,7 +1197,8 @@ def inline_source(cell: dict[str, Any], *, name: str = "") -> Optional["Metric"]
     if not name and not cell_title(cell):
         dfn = get_def(str(cell["dataset"]))  # untitled: named after its data, as a metric's card is after the metric
         name = str(getattr(dfn, "label", "") or "") if dfn is not None else ""
-    options: dict[str, Any] = cell.get("options") or {}
+    found = cell.get("options")
+    options: dict[str, Any] = found if isinstance(found, dict) else {}
     raw_style = options.get("style")
     style: dict[str, Any] = raw_style if isinstance(raw_style, dict) else {}
     thresholds = options.get("thresholds")
@@ -975,7 +1284,7 @@ def _unknown_option_problems(ct: ComponentType, options: dict[str, Any]) -> list
     """An option the card doesn't read would be saved and do nothing."""
     known = {spec["name"] for spec in ct.options_schema}
     # Whether these fit this card has its own, clearer refusals.
-    unknown = sorted(set(options) - known - {"style", "thresholds", "drilldown", "publish", "listen"})
+    unknown = sorted(set(options) - known - {"style", "thresholds", "drilldown", "publish", "listen", "more"})
     if not unknown:
         return []
     takes = ", ".join(sorted(known)) or "none"
@@ -988,7 +1297,7 @@ def _unknown_option_problems(ct: ComponentType, options: dict[str, Any]) -> list
 def _missing_caps(ct: ComponentType, metric: "Metric") -> list[str]:
     if not ct.requires:
         return []
-    from apps.datasets.capabilities import DATE, REASONS, capabilities, missing_for
+    from apps.datasets.capabilities import DATE, REASONS, missing_for
 
     if metric.is_rate or metric.is_manual:
         if ct.requires == {DATE}:
@@ -1001,7 +1310,7 @@ def _missing_caps(ct: ComponentType, metric: "Metric") -> list[str]:
     if ds is None:
         return ["needs an available dataset"]
     try:
-        caps = capabilities(ds.schema())
+        caps = ds.capabilities()  # columns only: schema() would count every filter's values
     except Exception:  # noqa: BLE001
         return []
     out = [REASONS.get(m, m) for m in sorted(missing_for(ct.requires, caps))]
@@ -1288,15 +1597,68 @@ def widget_refused(cell: dict[str, Any], user: Any) -> bool:
     return False
 
 
+def _cell_widget(cell: dict[str, Any]) -> tuple[Any, Any] | None:
+    """``(widget, model_info|None)`` an info card places, or None when it's gone."""
+    key = (cell.get("options") or {}).get("widget")
+    for wkey, widget, info in available_widgets():
+        if wkey == key:
+            return widget, info
+    return None
+
+
+def _widget_downloadable(cell: dict[str, Any], user: Any) -> bool:
+    """An info card downloads only when its widget supplies rows (``get_rows``)
+    and *user* may see the widget (its ``visible_to``, as the card applies it)."""
+    from apps.smallstack.displays import widget_has_rows
+
+    found = _cell_widget(cell)
+    if found is None or not widget_has_rows(found[0]):
+        return False
+    try:
+        return bool(found[0].visible_to(user))
+    except Exception:  # noqa: BLE001 — a gate that fails closes
+        return False
+
+
+def widget_values(cell: dict[str, Any], ctx: CellContext) -> dict[str, Any]:
+    """An info card as data: its widget's ``headline``, ``detail`` and
+    ``status``, and ``rows`` when the widget supplies them (its card's Download
+    data). Behind the widget's own gate, as the card is."""
+    from apps.smallstack.displays import widget_data, widget_rows
+
+    found = _cell_widget(cell)
+    if found is None:
+        return {"error": "This widget is no longer registered."}
+    widget, info = found
+    user = ctx.request.user
+    try:
+        visible = widget.visible_to(user)
+    except Exception:  # noqa: BLE001 — a gate that fails closes
+        visible = False
+    if not visible:
+        return {"restricted": True}
+    model_class = info.model_class if info is not None else None
+    try:
+        data = widget_data(widget, user, model_class)
+        rows = widget_rows(widget, user, model_class)
+    except Exception:  # noqa: BLE001 — one widget's bug must not take the snapshot down
+        logger.warning("dashboard widget %s values failed", (cell.get("options") or {}).get("widget"), exc_info=True)
+        return {"error": "This widget failed to load."}
+    out: dict[str, Any] = {k: data.get(k) for k in ("headline", "detail", "status") if data.get(k) not in (None, "")}
+    if rows is not None:
+        out["rows"] = rows
+    return out
+
+
 def build_widget(cell: dict[str, Any], ctx: CellContext) -> dict[str, Any]:
     from django.utils.safestring import mark_safe
 
     from apps.smallstack.dashboard import widget_url
 
-    key = (cell.get("options") or {}).get("widget")
-    for wkey, widget, info in available_widgets():
-        if wkey != key:
-            continue
+    found = _cell_widget(cell)
+    if found is not None:
+        widget, info = found
+        wkey = (cell.get("options") or {}).get("widget")
         # The widget's own gate (``visible_to``), as the /smallstack/ cards
         # apply it: a board shared wider than the widget's numbers.
         try:
@@ -1405,6 +1767,60 @@ def build_text(cell: dict[str, Any], ctx: CellContext) -> dict[str, Any]:
     looks = {name: opts.get(name) or _TEXT_DEFAULTS[name] for name in TEXT_LOOKS}
     classes = " ".join(f"tx-{name}-{value}" for name, value in looks.items() if value)
     return {"html": mark_safe(render_markdown(md, toc=False)["html"]), "label": cell_title(cell), "classes": classes}
+
+
+#: A card's own link to a page (``options.more``), any type: ``{url, label?,
+#: new_tab?}``, drawn at the card's foot as "More →" (or its label).
+MORE_LINK_LABEL = "More"
+MORE_LINK_MAX_LABEL = 40
+
+
+def clean_more_link(value: Any) -> tuple[Optional[dict[str, Any]], list[str]]:
+    """``options.more`` checked and tidied: ``(link, problems)``. A blank url
+    means no link (``None``, no problem), so clearing the field removes it. The
+    url is a page of this site or an http(s) address (:func:`menu_url_problem`);
+    the label defaults to "More" and is left out when it is the default."""
+    if value in (None, "", {}):
+        return None, []
+    if not isinstance(value, dict):
+        return None, [": {url, label?, new_tab?}"]
+    problems = []
+    unknown = sorted(set(value) - {"url", "label", "new_tab"})
+    if unknown:
+        problems.append(f": unknown key(s) {unknown}")
+    url = value.get("url")
+    if url in (None, "") or (isinstance(url, str) and not url.strip()):
+        return None, problems
+    url_problem = menu_url_problem(url)
+    if url_problem or str(url).strip().lower().startswith("mailto:"):
+        problems.append(".url: a page of this site (/…) or an http(s) address")
+    label = value.get("label", "")
+    if label not in (None, "") and (not isinstance(label, str) or len(label.strip()) > MORE_LINK_MAX_LABEL):
+        problems.append(f".label: text, at most {MORE_LINK_MAX_LABEL} characters")
+    if "new_tab" in value and not isinstance(value["new_tab"], bool):
+        problems.append(".new_tab: true or false")
+    if problems:
+        return value, problems
+    link: dict[str, Any] = {"url": str(url).strip()}
+    if isinstance(label, str) and label.strip() and label.strip() != MORE_LINK_LABEL:
+        link["label"] = label.strip()
+    if value.get("new_tab"):
+        link["new_tab"] = True
+    return link, []
+
+
+def more_link(cell: dict[str, Any]) -> Optional[dict[str, Any]]:
+    """What a card's foot link draws (``{url, label, new_tab, external}``), or
+    None when it has none or what's stored no longer passes."""
+    link, problems = clean_more_link((cell.get("options") or {}).get("more"))
+    if link is None or problems:
+        return None
+    return {
+        "url": link["url"],
+        "label": link.get("label") or MORE_LINK_LABEL,
+        "new_tab": bool(link.get("new_tab")),
+        "external": link["url"].lower().startswith(("http://", "https://")),
+    }
 
 
 #: The most links a menu card holds.
@@ -1544,6 +1960,7 @@ def register_builtins() -> None:
             label="Single stat",
             stylable=True,
             drillable=True,
+            sends_slices=False,  # its one click opens all its rows
             single_value=True,
             description="One number, a saved metric or a filter of your own, coloured by its rules; click for rows.",
             group="Stats",
@@ -1592,6 +2009,8 @@ def register_builtins() -> None:
             ),
             template="dashboards/cells/widget.html",
             build=build_widget,
+            values=widget_values,
+            downloadable=_widget_downloadable,
             default_size=(3, 2),
             validate=_validate_widget,
             visible_to=_staff_only,

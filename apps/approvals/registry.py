@@ -30,7 +30,7 @@ from typing import Any, Callable, Iterator
 logger = logging.getLogger(__name__)
 
 # on_decision receives the ApprovalRequest AFTER a terminal transition
-# (approved / rejected / canceled / expired) — it reads req.status.
+# (approved / rejected / canceled / expired / stale) — it reads req.status.
 DecisionCallback = Callable[[Any], None]
 # can_decide(user, req) -> bool. NARROWS the default policy only (ANDed) —
 # a hook can never widen past the self-approval / assignee / staff gates.
@@ -46,6 +46,11 @@ class ApprovalKind:
     # dotted is import-order-safe (scheduler task_path idiom).
     on_decision: DecisionCallback | str | None = None
     can_decide: EligibilityHook | None = None
+    # decide_refusal(user, req) -> str: why ``can_decide`` refuses ``user``,
+    # in words the person can act on ("deciding needs accounts.view_user"),
+    # shown on the request page and returned by every decide surface instead
+    # of "not eligible". It must not reveal what the person can't read.
+    decide_refusal: Callable[[Any, Any], str] | None = None
     # can_cancel(user, req) -> bool. NARROWS who may withdraw a pending request
     # (the requester or any staff by default), ANDed and failing closed like
     # can_decide. Set it on a kind whose target must not be able to make the
@@ -86,6 +91,11 @@ class ApprovalKind:
     # the callback would refuse anyway (the approver can't make this change), so
     # nobody reads "approved" for a change that never happened.
     check_approve: Callable[[Any, Any], str | None] | None = None
+    # What an approval of this kind depends on in its target: ``fn(target)``
+    # returning JSON-able data, or False for no check. None (the default)
+    # fingerprints every stored field but auto_now timestamps. If it differs
+    # when someone approves, the request goes ``stale`` instead (fingerprint.py).
+    fingerprint: Callable[[Any], Any] | bool | None = None
 
     def __post_init__(self) -> None:
         if not self.label:
@@ -119,6 +129,7 @@ def approval_kind(
     label: str = "",
     description: str = "",
     can_decide: EligibilityHook | None = None,
+    decide_refusal: Callable[[Any, Any], str] | None = None,
     can_cancel: EligibilityHook | None = None,
     view_permission: str | tuple[str, ...] = "",
     default_expires_in: timedelta | None = None,
@@ -128,6 +139,7 @@ def approval_kind(
     assignable: list[str] | Callable[[Any], bool] | None = None,
     remote_filing: bool = True,
     check_approve: Callable[[Any, Any], str | None] | None = None,
+    fingerprint: Callable[[Any], Any] | bool | None = None,
 ) -> Callable[[DecisionCallback], DecisionCallback]:
     """Decorator: the decorated function becomes the kind's on_decision
     callback. Returns the function unchanged (@scheduled idiom)."""
@@ -140,6 +152,7 @@ def approval_kind(
                 description=description,
                 on_decision=fn,
                 can_decide=can_decide,
+                decide_refusal=decide_refusal,
                 can_cancel=can_cancel,
                 view_permission=view_permission,
                 default_expires_in=default_expires_in,
@@ -149,6 +162,7 @@ def approval_kind(
                 assignable=assignable,
                 remote_filing=remote_filing,
                 check_approve=check_approve,
+                fingerprint=fingerprint,
             )
         )
         return fn

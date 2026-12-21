@@ -26,6 +26,7 @@ from django.http import Http404, HttpRequest, HttpResponse, JsonResponse, QueryD
 from django.urls import URLPattern, path
 from django.views.decorators.csrf import csrf_exempt
 
+from . import row_versions
 from .audit import ADDITION, CHANGE, DELETION, log_write
 from .crud import Action, BulkAction, _apply_admin_filters, _apply_ordering_fields
 from .exceptions import FeatureDisabled
@@ -375,6 +376,26 @@ def _token_from_authorization(auth_header: str) -> str | None:
     return None
 
 
+def _rate_limited(request: HttpRequest, token: Any) -> JsonResponse | None:
+    """Count this call against ``token``'s rate limit (rate_limits.py); a 429
+    with ``Retry-After`` when it's over, else None. Once per request, however
+    many times the view authenticates."""
+    if getattr(request, "_rate_limit_counted", False):
+        return None
+    setattr(request, "_rate_limit_counted", True)
+    from . import rate_limits
+
+    decision = rate_limits.hit(token, write=request.method not in ("GET", "HEAD", "OPTIONS"))
+    if decision.allowed:
+        return None
+    response = _error(decision.message, 429, code="rate_limited")
+    response["Retry-After"] = str(decision.retry_after)
+    response["X-RateLimit-Limit"] = str(decision.limit)
+    response["X-RateLimit-Remaining"] = "0"
+    response["X-RateLimit-Reset"] = str(decision.reset_at)
+    return response
+
+
 def authenticate_api_request(
     request: HttpRequest,
     *,
@@ -417,6 +438,9 @@ def authenticate_api_request(
         # Dynamic attributes read back downstream (audit log, throttling).
         setattr(request, "_api_token", token)
         setattr(request, "_api_token_auth", True)
+        refused = _rate_limited(request, token)
+        if refused is not None:
+            return None, refused
         return user, None
 
     # No token header — use existing session auth. A session is ambient: a
@@ -426,7 +450,6 @@ def authenticate_api_request(
     # ``check_csrf=False`` is for dry runs only (a preview that never saves).
     if request.user.is_authenticated:
         if check_csrf and request.method not in ("GET", "HEAD", "OPTIONS", "TRACE"):
-            from django.conf import settings as dj_settings
             from django.middleware.csrf import CsrfViewMiddleware
 
             class _Check(CsrfViewMiddleware):
@@ -438,17 +461,6 @@ def authenticate_api_request(
 
             check = _Check(lambda r: None)  # type: ignore[arg-type,return-value]
             if check.process_view(request, None, (), {}) is not None:  # type: ignore[arg-type]
-                if not getattr(dj_settings, "SMALLSTACK_API_SESSION_CSRF", True):
-                    # The one-release escape hatch: let it through, and say
-                    # which caller to fix (removed in 0.36.0).
-                    logger.warning(
-                        "api: %s %s on a session without a valid CSRF token (%s) was allowed because "
-                        "SMALLSTACK_API_SESSION_CSRF=False; send X-CSRFToken before 0.36.0 refuses it",
-                        request.method,
-                        request.path,
-                        check.reason,
-                    )
-                    return request.user, None
                 return None, _error(
                     f"CSRF check failed: {check.reason.rstrip('.')}. With session auth, send the X-CSRFToken header "
                     "(the csrftoken cookie) from a trusted origin; scripts and other sites should use an API token.",
@@ -793,7 +805,7 @@ def _compute_aggregations(request: HttpRequest, qs, crud_config) -> tuple[dict, 
     if count_by:
         if count_by not in filter_fields:
             return {}, _error(f"count_by field '{count_by}' not in filter_fields", 400)
-        rows = qs.values(count_by).annotate(_count=Count("id")).order_by(count_by)
+        rows = qs.values(count_by).annotate(_count=Count("pk")).order_by(count_by)  # any key name
         extra["counts"] = {
             str(row[count_by]).lower() if isinstance(row[count_by], bool) else str(row[count_by]): row["_count"]
             for row in rows
@@ -1213,7 +1225,7 @@ def _make_api_detail_view(crud_config):
         if request.method == "GET":
             fields = crud_config._get_detail_fields() or crud_config.fields
             data = _serialize(obj, fields, crud_config.api_extra_fields, expand_fields)
-            return JsonResponse(_shown(crud_config, request, data))
+            return _with_etag(JsonResponse(_shown(crud_config, request, data)), obj)
 
         elif request.method in ("PUT", "PATCH"):
             if Action.UPDATE not in crud_config.actions:
@@ -1231,10 +1243,14 @@ def _make_api_detail_view(crud_config):
                 crud_config.check_cascade_permission(obj, request)
             except PermissionDenied as exc:
                 return _error(str(exc) or "Permission denied", 403)
-            log_write(request.user, obj, DELETION, "REST API")  # before delete
             from django.db import transaction
 
             with transaction.atomic():
+                try:  # If-Match: delete only the version the caller read
+                    row_versions.check(obj, _if_match(request))
+                except row_versions.VersionMismatch as exc:
+                    return _precondition_failed(exc)
+                log_write(request.user, obj, DELETION, "REST API")  # before delete
                 crud_config.on_delete(request, obj)
                 obj.delete()
             return HttpResponse(status=204)
@@ -1436,7 +1452,7 @@ def _api_create(request, crud_config):
         log_write(request.user, obj, ADDITION, "REST API")
         expand_fields = _resolve_expand_fields(request, crud_config)
         fields = crud_config._get_detail_fields() or crud_config.fields
-        return JsonResponse(
+        response = JsonResponse(
             _with_ignored(
                 _shown(crud_config, request, _serialize(obj, fields, crud_config.api_extra_fields, expand_fields)),
                 raw,
@@ -1444,11 +1460,51 @@ def _api_create(request, crud_config):
             ),
             status=201,
         )
+        return _with_etag(response, obj)
     return JsonResponse({"errors": form.errors}, status=400)
 
 
+def _if_match(request) -> list[str] | None:
+    return row_versions.parse_if_match(request.headers.get("If-Match", ""))
+
+
+def _with_etag(response: HttpResponse, obj) -> HttpResponse:
+    """Give a successful single-row answer the row's version as its ``ETag``,
+    for the caller to send back in ``If-Match`` (row_versions.py)."""
+    if 200 <= response.status_code < 300:
+        version = row_versions.version_of(obj)
+        if version:
+            response["ETag"] = row_versions.etag(version)
+    return response
+
+
+def _precondition_failed(exc: row_versions.VersionMismatch) -> JsonResponse:
+    response = _error(str(exc), 412, code="conflict")
+    if exc.current:
+        response["ETag"] = row_versions.etag(exc.current)
+    return response
+
+
 def _api_update(request, obj, crud_config):
-    """Handle PUT/PATCH on detail endpoint."""
+    """Handle PUT/PATCH on detail endpoint.
+
+    With ``If-Match``, the row is locked and compared first, and the write is
+    made in the same transaction: a row changed since the caller read it is
+    left alone (412) rather than overwritten."""
+    expected = _if_match(request)
+    if expected is None:
+        return _with_etag(_api_write(request, obj, crud_config), obj)
+    from django.db import transaction
+
+    with transaction.atomic():
+        try:
+            row_versions.check(obj, expected)
+        except row_versions.VersionMismatch as exc:
+            return _precondition_failed(exc)
+        return _with_etag(_api_write(request, obj, crud_config), obj)
+
+
+def _api_write(request, obj, crud_config):
     from .form_bridge import build_form, merge_form_payload
 
     raw, err = _load_json_body(request)

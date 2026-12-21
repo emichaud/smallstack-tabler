@@ -141,7 +141,7 @@
 .main-content table tbody th {
     border: none !important;
     padding: 10px 16px;
-    font-size: 0.85rem;
+    font-size: 0.875rem;  /* 12.25px: 0.85rem was 11.9, under the 12px legible line on a phone */
     text-align: left;
 }
 
@@ -208,6 +208,14 @@
     -webkit-appearance: none;
 }
 .th-sort:hover { color: var(--primary); }
+/* A header's label (.th-label) may shrink within its column: here it wraps onto
+   another line as the column narrows, and the sort arrow keeps its place. A
+   table that keeps headers on one line cuts it with an ellipsis instead (the
+   dataset browser, browse.css); table-resize.js titles a cut label in full. */
+.th-sort { min-width: 0; }
+.th-label { min-width: 0; }
+.th-sort > [aria-hidden] { flex: none; }
+.th-sort:focus-visible { outline-offset: -2px; }  /* inside the header, which clips */
 /* Numeric columns: the header label sits over the numbers it sorts. */
 .crud-table thead th.th-right .th-sort { justify-content: flex-end; text-align: right; }
 .crud-table thead th.th-right { text-align: right; }
@@ -227,6 +235,9 @@
    -------------------------------------------------------------------------- */
 .crud-table thead th[data-field] {
     position: relative;
+    /* Whatever a header holds stays in its column (a word longer than it is cut),
+       never over the next one. */
+    overflow: hidden;
 }
 /* A resized table can be wider than the card. The wrapper must scroll it, not
    hand its min-content width up to a flex/grid ancestor (which would widen the
@@ -242,9 +253,9 @@
 .col-resizer {
     position: absolute;
     top: 0;
-    right: -5px;
+    right: 0;   /* inside the header, which clips what it holds */
     bottom: 0;
-    width: 10px;
+    width: 8px;
     cursor: col-resize;
     touch-action: none;
     user-select: none;
@@ -261,7 +272,7 @@
     position: absolute;
     top: 20%;
     bottom: 20%;
-    left: 4px;
+    left: 6px;   /* on the column's edge */
     width: 2px;
     border-radius: 1px;
     background: transparent;
@@ -289,7 +300,7 @@
     width: 6px;
 }
 .crud-table thead th[data-field]:last-child .col-resizer::after {
-    left: 2px;
+    left: 4px;
 }
 
 /* Rendered-markdown tables (render_markdown wraps each in .md-table): a table
@@ -581,7 +592,10 @@ ul.pagination li.active span {
 [data-theme="dark"] :where(.content-wrapper) input[type="datetime-local"],
 [data-theme="dark"] :where(.content-wrapper) input[type="time"],
 [data-theme="dark"] :where(.content-wrapper) input[type="month"],
-[data-theme="dark"] :where(.content-wrapper) input[type="week"] {
+[data-theme="dark"] :where(.content-wrapper) input[type="week"],
+[data-theme="dark"] :where(.content-wrapper) input[type="checkbox"],
+[data-theme="dark"] :where(.content-wrapper) input[type="radio"] {
+    /* Unticked boxes otherwise draw the browser's light, white square on a dark card. */
     color-scheme: dark;
 }
 
@@ -841,7 +855,7 @@ ul.pagination li.active span {
 
 @media (max-width: 600px) {
     .crud-form .crud-row {
-        grid-template-columns: 1fr;
+        grid-template-columns: minmax(0, 1fr);
     }
 }
 
@@ -954,7 +968,7 @@ ul.pagination li.active span {
 
 @media (max-width: 600px) {
     .crud-form-grid .crud-field {
-        grid-template-columns: 1fr;
+        grid-template-columns: minmax(0, 1fr);
     }
     .crud-form-grid .crud-field-label {
         border-right: none;
@@ -2025,7 +2039,10 @@ button.btn-danger {
 .filter-toggle.active {
     background: color-mix(in srgb, var(--primary) 15%, var(--body-bg));
     border-color: var(--primary);
-    color: var(--primary);
+    /* Body text, not --primary: --primary text is under 4.5:1 on several
+       palettes (orange/gold light); the border and an underline carry the accent. */
+    color: var(--body-fg);
+    box-shadow: inset 0 -2px 0 var(--primary);
     font-weight: 600;
 }
 
@@ -3258,6 +3275,10 @@ a.dashboard-widget:hover,
     color: var(--body-quiet-color);
     line-height: 1.45;
 }
+@media (max-width: 600px) {
+    /* A phone's card spans the screen: room for the detail line at a legible 12px+. */
+    .dashboard-widget .widget-detail { font-size: 0.875rem; }
+}
 
 /* A widget's own body (template_name), in place of the headline and detail. */
 .dashboard-widget .widget-body {
@@ -3477,7 +3498,7 @@ a.dashboard-widget.widget-status-error,
 .activity-kv li:last-child { border-bottom: none; }
 .activity-kv .k { color: var(--body-quiet-color); flex: 0 0 auto; }
 .activity-kv .v { text-align: right; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-variant-numeric: tabular-nums; }
-.activity-mono { font-family: ui-monospace, "Cascadia Code", Menlo, Consolas, monospace; font-size: 0.85rem; }
+.activity-mono { font-family: ui-monospace, "Cascadia Code", Menlo, Consolas, monospace; font-size: 0.875rem; }
 
 /* Section tabs in a page header (the Status and Access areas): the sections
    of one admin area, the current one filled. */
@@ -3634,7 +3655,7 @@ a.resource-path-open:hover, a.resource-path-open:focus-visible { color: var(--pr
 .activity-grid { display: grid; grid-template-columns: minmax(0, 2fr) minmax(0, 1fr); gap: 24px; margin-bottom: 24px; }
 .activity-grid-even { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 24px; margin-bottom: 24px; }
 @media (max-width: 900px) {
-    .activity-grid, .activity-grid-even { grid-template-columns: 1fr; }
+    .activity-grid, .activity-grid-even { grid-template-columns: minmax(0, 1fr); }
 }
 
 /* ==========================================================================

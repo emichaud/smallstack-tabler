@@ -137,6 +137,37 @@ Lockout is configured in `config/settings/smallstack.py`:
 | `AXES_LOCKOUT_PARAMETERS` | `["username", "ip_address"]` | Lock per username+IP combination |
 | `AXES_RESET_ON_SUCCESS` | `True` | Reset failure count after successful login |
 
+### Rate limits per token
+
+Every API token has a budget a minute, counted separately for **reads**
+(`GET`/`HEAD`, read-only MCP tools) and **writes** (everything else, write MCP
+tools). Over it, the call is refused before anything runs: REST answers **`429`**
+with `"code": "rate_limited"`, `Retry-After` (seconds to the next minute) and
+`X-RateLimit-Limit` / `-Remaining` / `-Reset`; MCP refuses with the `rate_limited`
+code. **Browser sessions are never limited**, so the site's own pages and
+dashboards aren't affected; only callers using an API token are.
+
+| Where the numbers come from (first wins) | How to change it |
+|---|---|
+| The token's own limit: one number for reads and writes; `0` = no limit | its page (`/smallstack/tokens/<pk>/` → Rate limit), or `sc token limit <prefix> <n\|site\|none>` |
+| The site's limits, as edited | `/smallstack/api/limits/` (the API pages' **Limits** tab), or `sc token limit --read N --write N --staff-multiplier N [--on\|--off]` |
+| `SMALLSTACK_API_RATE_LIMITS` in settings: the defaults | `config/settings/smallstack.py`; *Reset to defaults* / `sc token limit --reset` returns to them |
+
+The shipped defaults: **120 reads and 30 writes a minute** per token; a staff
+account's tokens get **×2**. `enabled: False` (setting, page or `--off`) turns
+every limit off. Changing the site's limits or a token's own needs
+`smallstack.change_ratelimitpolicy` (or a superuser), so a token's owner can't
+raise their own. Edits reach every server process within 10 seconds.
+
+One budget across every endpoint, split only into reads and writes: an agent
+can reason about one number, and the headers tell it where it stands. The
+counts are one row a token a minute (`RateLimitWindow`, an atomic `UPDATE`), so
+every process shares them on SQLite or Postgres without a cache server. The
+Limits page shows the busiest tokens of the last hour and how many calls each
+had refused; a token refused 10+ calls in an hour is also a threat signal on the
+Activity tab. Floods from many addresses belong at the proxy (kamal-proxy,
+Cloudflare), not here. `apps/smallstack/rate_limits.py`.
+
 ### Session (Browser)
 
 If the user is logged in via Django session, API endpoints work without a token.
@@ -147,13 +178,10 @@ a session and no token is refused with 403. Reads don't need it, and token
 callers (Bearer/Basic) are unaffected: scripts, SPAs on another origin and other
 servers should use a token.
 
-**Upgrading a project whose scripts don't send the header yet:** set
-`SMALLSTACK_API_SESSION_CSRF=False` for one release. Those writes are then
-allowed, each logged as a WARNING from `apps.smallstack.api` with the method,
-path and reason (a route that runs its own CSRF check, such as the dashboard
-picture upload, keeps refusing), so you can find every caller; `manage.py check` warns
-(`smallstack.W002`) while it's off. Fix the callers, remove the setting. The
-switch is removed in 0.34.0.
+There is no switch to turn this off: the `SMALLSTACK_API_SESSION_CSRF` escape
+hatch was removed in 0.36.0, and a project that still sets it gets a
+`manage.py check` warning (`smallstack.W002`). A script that writes on a session
+sends the header or moves to a token.
 
 ## Token Types & Access Levels
 
@@ -692,6 +720,33 @@ Success: 200 with serialized object
 
 PATCH merges incoming data with the existing object's values. PUT requires all fields.
 
+### Edits that don't overwrite each other (`ETag` / `If-Match`)
+
+Every single-row answer (detail `GET`, a create's `201`, an update's `200`)
+carries the row's version as its `ETag`: a hash of the row as stored, on every
+model, no field to add. Send it back in `If-Match` on `PUT` / `PATCH` / `DELETE`
+and the write is made only while the row is still at that version; if someone
+(a person in the browser, an agent, a script) saved it since, nothing is saved
+and you get **`412`** with `"code": "conflict"` and the row's current `ETag`.
+Read it again, re-apply your change, send the new ETag. Without `If-Match` a
+write works as before (last write wins); `If-Match: *` only requires that the
+row still exists.
+
+```
+GET api/manage/widgets/1/          → ETag: "5e00bc88…"
+PATCH api/manage/widgets/1/
+If-Match: "5e00bc88…"
+{"category": "Updated"}            → 200, ETag: "<new version>"   (or 412: changed since you read it)
+```
+
+The comparison runs in the write's transaction with the row locked, so two
+writers holding the same version can't both pass. Columns the system rewrites as
+a row is *used* aren't part of the version (a model lists them in
+`row_version_ignore`; an account's `last_login` is always left out), so a token
+in use or a ticking schedule can still be edited. The same check is
+`if_version` / `row_version` over MCP, `--if-version` in `sc`, and a hidden
+`_row_version` on the browser's edit form (`apps/smallstack/row_versions.py`).
+
 ### Delete
 
 ```
@@ -735,6 +790,8 @@ All errors use a consistent format: `{"errors": {"__all__": ["message"]}}` for g
 | 403 | `{"errors": {"__all__": ["Staff access required"]}}` | Non-staff user |
 | 404 | `{"errors": {"__all__": ["Not found"]}}` | Object doesn't exist |
 | 405 | `{"errors": {"__all__": ["Method not allowed"]}}` | Action not in `actions` |
+| 429 | `{"errors": {"__all__": ["Rate limit reached: this token may make 120 reads a minute. Try again in 12 seconds."]}, "code": "rate_limited"}` | The token's rate limit for this minute (`Retry-After` header) |
+| 412 | `{"errors": {"__all__": ["This row changed since you read it…"]}, "code": "conflict"}` | `If-Match` no longer matches the row (its current `ETag` is in the response) |
 
 ## Serialization
 

@@ -33,6 +33,7 @@ from django.core.management.base import BaseCommand, CommandError
 from django.db.models import Model
 from django.http import HttpRequest, QueryDict
 
+from apps.smallstack import row_versions
 from apps.smallstack.api import apply_filters, apply_ordering, apply_search, serialize
 from apps.smallstack.audit import ADDITION, CHANGE, DELETION, log_write
 from apps.smallstack.cli_format import json_dump, table
@@ -397,6 +398,8 @@ class Command(BaseCommand):
             raise CommandError(f"{self._canonical_token(view.model)} {opts.pk!r} not found")
 
         result = self._shown(view, actor, req, serialize(obj, self._display_fields(view, view._get_detail_fields())))
+        # For `sc set/rm --if-version` (row_versions.py): change only this version.
+        result[row_versions.RESULT_KEY] = row_versions.version_of(obj)
         if opts.json:
             self.stdout.write(json_dump(result))
             return
@@ -622,6 +625,7 @@ class Command(BaseCommand):
         parser.add_argument("--stdin-field", help="read this field's value from stdin (or -f FILE)")
         parser.add_argument("-f", "--file", help="read the --stdin-field value from FILE")
         parser.add_argument("--user", help="act as this username (audit actor + staff gate)")
+        parser.add_argument("--if-version", help="update only if the row is still at this row_version (sc get)")
         parser.add_argument("--json", action="store_true")
         opts, extras = parser.parse_known_args(argv)
 
@@ -643,6 +647,22 @@ class Command(BaseCommand):
         form_class = self._form_class_for(view)
         self._validate_write_fields(form_class, fields)
 
+        from django.db import transaction
+
+        with transaction.atomic():
+            self._check_version(obj, opts.if_version)
+            obj = self._update(view, obj, form_class, fields, actor, request)
+        self._emit_write(view, obj, as_json=opts.json, verb="updated")
+
+    def _check_version(self, obj: Model, expected: str | None) -> None:
+        """Refuse when ``--if-version`` was given and the row moved on (inside
+        the write's transaction, with the row locked)."""
+        try:
+            row_versions.check(obj, expected or None)
+        except row_versions.VersionMismatch as exc:
+            raise CommandError(str(exc)) from exc
+
+    def _update(self, view, obj, form_class, fields, actor, request):
         # PATCH-merge: existing values overlaid with incoming (mirrors the REST/MCP
         # path). Native values — a populated JSONField round-trips unchanged.
         merged = merge_form_payload(
@@ -661,7 +681,7 @@ class Command(BaseCommand):
             raise CommandError("validation failed:\n  " + "\n  ".join(exc.messages))
         view.on_form_valid(request, form, obj, is_create=False)
         log_write(actor, obj, CHANGE, "CLI")
-        self._emit_write(view, obj, as_json=opts.json, verb="updated")
+        return obj
 
     def _cmd_rm(self, argv: list[str]) -> None:
         parser = self._parser("rm")
@@ -669,6 +689,7 @@ class Command(BaseCommand):
         parser.add_argument("pk", help="primary key")
         parser.add_argument("--force", action="store_true", help="required — there is no undo")
         parser.add_argument("--user", help="act as this username (audit actor + staff gate)")
+        parser.add_argument("--if-version", help="delete only if the row is still at this row_version (sc get)")
         parser.add_argument("--json", action="store_true")
         opts = parser.parse_args(argv)
 
@@ -690,8 +711,12 @@ class Command(BaseCommand):
                 f"refusing to delete {self._canonical_token(view.model)} #{obj.pk} without --force"
             )
         label = str(obj)
-        log_write(actor, obj, DELETION, "CLI")  # before delete — obj.pk still set
-        obj.delete()
+        from django.db import transaction
+
+        with transaction.atomic():
+            self._check_version(obj, opts.if_version)
+            log_write(actor, obj, DELETION, "CLI")  # before delete — obj.pk still set
+            obj.delete()
         if opts.json:
             self.stdout.write(json_dump({"deleted": True, "pk": opts.pk}))
             return
@@ -714,7 +739,7 @@ class Command(BaseCommand):
         call_command(command, *args, stdout=self.stdout, stderr=self.stderr)
 
     def _cmd_doctor(self, argv: list[str]) -> None:
-        """sc doctor [api|mcp|search|all] [--json …] — health-check the framework surfaces."""
+        """sc doctor [api|mcp|search|webhook|migrations|all] [--json …] — health-check the framework surfaces."""
         rest = list(argv)
         which = "all"
         if rest and not rest[0].startswith("-"):
@@ -724,13 +749,15 @@ class Command(BaseCommand):
             "mcp": "mcp_doctor",
             "search": "search_doctor",
             "webhook": "webhook_doctor",
+            # Not in "all": it reads the migration plan, not a surface's health.
+            "migrations": "migration_doctor",
         }
         if which == "all":
             targets = ["api_doctor", "mcp_doctor", "search_doctor", "webhook_doctor"]
         elif which in mapping:
             targets = [mapping[which]]
         else:
-            raise CommandError(f"unknown doctor {which!r}; use api | mcp | search | webhook | all")
+            raise CommandError(f"unknown doctor {which!r}; use api | mcp | search | webhook | migrations | all")
         for cmd in targets:
             if len(targets) > 1:
                 self.stdout.write(self.style.MIGRATE_HEADING(f"\n=== {cmd} ==="))
@@ -779,7 +806,7 @@ class Command(BaseCommand):
         self._run("access", list(argv))
 
     def _cmd_token(self, argv: list[str]) -> None:
-        """sc token create|list|revoke — API token operations."""
+        """sc token create|list|revoke|limit — API token operations."""
         rest = list(argv)
         sub = rest.pop(0) if rest else None
         if sub == "create":
@@ -788,8 +815,98 @@ class Command(BaseCommand):
             self._token_list(rest)
         elif sub == "revoke":
             self._token_revoke(rest)
+        elif sub == "limit":
+            self._token_limit(rest)
         else:
-            raise CommandError("usage: sc token create <username> [--name --access-level] | list | revoke <prefix>")
+            raise CommandError(
+                "usage: sc token create <username> [--name --access-level] | list | revoke <prefix> "
+                "| limit [<prefix> <n|site|none>] [--read N --write N --staff-multiplier N --on|--off|--reset]"
+            )
+
+    def _token_limit(self, argv: list[str]) -> None:
+        """sc token limit — read or change the API rate limits (rate_limits.py).
+
+        ``sc token limit`` prints the site's; ``--read/--write/--staff-multiplier``
+        and ``--on/--off`` change them (as the Limits page does), ``--reset`` puts
+        back the defaults from settings; ``sc token limit <prefix> <n|site|none>``
+        sets one token's own limit (``site``: back to the site's; ``none``: no limit)."""
+        from apps.smallstack import rate_limits
+        from apps.smallstack.models import APIToken, RateLimitPolicy
+
+        parser = self._parser("token limit")
+        parser.add_argument("prefix", nargs="?", help="a token's prefix, to set its own limit")
+        parser.add_argument("value", nargs="?", help="requests a minute, 'site' (the site's) or 'none' (no limit)")
+        parser.add_argument("--read", type=int, help="the site's reads a minute (0: no limit)")
+        parser.add_argument("--write", type=int, help="the site's writes a minute (0: no limit)")
+        parser.add_argument("--staff-multiplier", type=int, help="staff tokens get this many times the limits")
+        parser.add_argument("--on", action="store_true", help="turn the limits on")
+        parser.add_argument("--off", action="store_true", help="turn every limit off")
+        parser.add_argument("--reset", action="store_true", help="the site's limits back to the defaults from settings")
+        parser.add_argument("--json", action="store_true")
+        opts = parser.parse_args(argv)
+
+        if opts.prefix:
+            if opts.value is None:
+                raise CommandError("usage: sc token limit <prefix> <n|site|none>")
+            tokens = list(APIToken.objects.filter(prefix=opts.prefix, is_active=True))
+            if not tokens:
+                raise CommandError(f"no active token with prefix {opts.prefix!r}")
+            word = opts.value.strip().lower()
+            if word in ("site", "default"):
+                value = None
+            elif word in ("none", "unlimited"):
+                value = 0
+            elif word.isdigit():
+                value = int(word)
+            else:
+                raise CommandError("the limit is a number of requests a minute, 'site' or 'none'")
+            for token in tokens:
+                token.rate_limit = value
+                token.save(update_fields=["rate_limit"])
+                log_write(None, token, CHANGE, "CLI")
+            self.stdout.write(self.style.SUCCESS(f"{opts.prefix}: {rate_limits.describe(tokens[0])}"))
+            return
+
+        changing = opts.read is not None or opts.write is not None or opts.staff_multiplier is not None
+        if opts.on and opts.off:
+            raise CommandError("--on or --off, not both")
+        if opts.reset:
+            RateLimitPolicy.objects.all().delete()
+        elif changing or opts.on or opts.off:
+            limits = rate_limits.current()
+            row = RateLimitPolicy.objects.order_by("pk").first() or RateLimitPolicy(
+                enabled=limits.enabled,
+                read_per_minute=limits.read_per_minute,
+                write_per_minute=limits.write_per_minute,
+                staff_multiplier=limits.staff_multiplier,
+            )
+            if opts.read is not None:
+                row.read_per_minute = max(0, opts.read)
+            if opts.write is not None:
+                row.write_per_minute = max(0, opts.write)
+            if opts.staff_multiplier is not None:
+                row.staff_multiplier = max(1, opts.staff_multiplier)
+            if opts.on or opts.off:
+                row.enabled = bool(opts.on)
+            row.save()
+        rate_limits.invalidate()
+        limits = rate_limits.current()
+        data = {
+            "enabled": limits.enabled,
+            "read_per_minute": limits.read_per_minute,
+            "write_per_minute": limits.write_per_minute,
+            "staff_multiplier": limits.staff_multiplier,
+            "source": limits.source,
+        }
+        if opts.json:
+            self.stdout.write(json_dump(data))
+            return
+        state = "on" if limits.enabled else "off"
+        where = "edited" if limits.source == "page" else "the defaults from settings"
+        self.stdout.write(
+            f"API rate limits {state} ({where}): {limits.read_per_minute or 'any'} reads, "
+            f"{limits.write_per_minute or 'any'} writes a minute per token; staff ×{limits.staff_multiplier}"
+        )
 
     def _token_list(self, argv: list[str]) -> None:
         from apps.smallstack.models import APIToken

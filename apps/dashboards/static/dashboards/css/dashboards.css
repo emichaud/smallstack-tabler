@@ -67,6 +67,31 @@ a.dash-tag.is-current:link, a.dash-tag.is-current:visited { color: var(--primary
 
 /* ── grid + cells ────────────────────────────────────────────────────── */
 .grid-stack { min-height: 120px; }
+/* Until gridstack starts (it adds a gs-<columns> class), the same layout in CSS
+   grid from each card's stored place, so the first paint is where the cards end
+   up. Gridstack's own CSS stacks every card at top: 0 with no height until its
+   script runs, and the footer jumped when it did (CLS). 12 columns of 70px rows
+   (its cellHeight); at 700px wide and under it goes to one column, cards in
+   page order (the view sorts them top row first), and so does this. */
+#dash-grid:not([class*="gs-"]) {
+    display: grid;
+    grid-template-columns: repeat(12, minmax(0, 1fr));
+    grid-auto-rows: 70px;
+    container-type: inline-size;
+}
+#dash-grid:not([class*="gs-"]) > .grid-stack-item {
+    position: relative;
+    width: auto;
+    height: auto;
+    grid-column: var(--dash-x) / span var(--dash-w);
+    grid-row: var(--dash-y) / span var(--dash-h);
+}
+@container (max-width: 700px) {
+    #dash-grid:not([class*="gs-"]) > .grid-stack-item {
+        grid-column: 1 / -1;
+        grid-row: auto / span var(--dash-h);
+    }
+}
 .grid-stack > .grid-stack-item > .grid-stack-item-content {
     inset: 6px;
     overflow: hidden;
@@ -264,7 +289,8 @@ a.dash-tag.is-current:link, a.dash-tag.is-current:visited { color: var(--primary
 .dash-cell .nav-card-title,
 .dash-cell .stat-card-label,
 .dash-cell .widget-header,
-.dash-cell .dash-text > :first-child { padding-right: 2.5rem; box-sizing: border-box; }  /* the button: 1.75rem wide, 6px in */
+.dash-cell .dash-text > :first-child { padding-right: var(--dash-top-room, 2.5rem); box-sizing: border-box; }  /* the button: 1.75rem wide, 6px in */
+.dash-cell.has-about { --dash-top-room: 4.4rem; }  /* the ⓘ beside it */
 .dash-cell:hover .dash-cell-more,
 .dash-cell:focus-within .dash-cell-more,
 .dash-cell-more[aria-expanded="true"] { opacity: 1; }
@@ -524,7 +550,7 @@ a.dash-tile:hover, a.dash-tile:focus-visible {
     gap: 16px;
     align-items: start;
 }
-@media (max-width: 900px) { .mb-grid { grid-template-columns: 1fr; } }
+@media (max-width: 900px) { .mb-grid { grid-template-columns: minmax(0, 1fr); } }
 .mb-section { margin-bottom: 16px; }
 .mb-row { display: grid; grid-template-columns: repeat(auto-fit, minmax(180px, 1fr)); gap: 12px; align-items: start; }
 .mb-field { display: grid; gap: 0.3rem; align-content: start; margin-bottom: 0.9rem; }
@@ -679,7 +705,7 @@ a.dash-tile:hover, a.dash-tile:focus-visible {
 .df-choice--disabled { cursor: not-allowed; opacity: 0.55; }
 .df-choice--disabled:hover .df-choice-body { border-color: var(--card-border); }
 /* stacked, tighter tiles for a narrow column (the component builder's Name it) */
-.df-choice-cards--stack { grid-template-columns: 1fr; gap: 8px; margin-bottom: 0; }
+.df-choice-cards--stack { grid-template-columns: minmax(0, 1fr); gap: 8px; margin-bottom: 0; }
 .df-choice-cards--stack .df-choice-body { padding: 0.6rem 0.85rem; }
 
 /* the component builder's Name it: the fields beside who can see it */
@@ -688,7 +714,7 @@ a.dash-tile:hover, a.dash-tile:focus-visible {
 .cb-name-fields .mb-row .mb-field { margin-bottom: 0; }
 .cb-name-fields > .mb-help { margin: 0 0 0.75rem; }
 .cb-name-label { display: block; margin-bottom: 0.35rem; font-size: 0.82rem; font-weight: 500; color: var(--body-quiet-color); }  /* as .mb-field > label */
-@media (max-width: 760px) { .cb-name-grid { grid-template-columns: 1fr; } }
+@media (max-width: 760px) { .cb-name-grid { grid-template-columns: minmax(0, 1fr); } }
 
 .df-tile { margin-bottom: 1rem; }
 .df-tile .dash-tile-meta:empty { display: none; }
@@ -1018,7 +1044,7 @@ a.md-period[aria-current="true"] {
 .md-definition h3 { font-size: 0.9rem; margin: 1rem 0 0.4rem; }
 
 @media (max-width: 760px) {
-    .md-hero { grid-template-columns: 1fr; gap: 1.2rem; padding: 1.2rem; }
+    .md-hero { grid-template-columns: minmax(0, 1fr); gap: 1.2rem; padding: 1.2rem; }
     .md-readout { text-align: left; }
     .md-rules { justify-items: start; }
     .md-caption { margin-left: 0; }
@@ -1240,7 +1266,38 @@ a.ix-metric-main:hover .ix-metric-name { text-decoration: underline; }
     border-radius: var(--radius-md, 10px);
     background: color-mix(in srgb, var(--primary) 7%, var(--card-bg));
 }
+.dash-edit-note { flex: 1 1 20rem; min-width: 0; }
 .dash-edit-band p { margin: 0; flex: 1; font-size: 0.85rem; color: var(--body-quiet-color); }
+/* A linked card whose channel has nothing at the other end: a click that does nothing. */
+.dash-link-gaps { margin: 0.4rem 0 0; padding-left: 1.1rem; font-size: 0.85rem; color: var(--warning-fg); }
+.dash-link-fields .dash-check { display: flex; align-items: center; gap: 0.4rem; }
+.dash-link-fields select + input, .dash-link-fields .dash-check + input { margin-top: 0.35rem; }
+/* The Links panel: each channel, its senders → its listeners. */
+.dash-links-panel { margin-top: 0.4rem; font-size: 0.85rem; color: var(--body-quiet-color); }
+.dash-links-panel summary { cursor: pointer; color: var(--body-fg); font-weight: 500; width: fit-content; }
+.dash-links-panel ul { margin: 0.35rem 0 0; padding: 0; list-style: none; display: flex; flex-direction: column; gap: 0.3rem; }
+.dash-link-chip,
+.dash-link-badge {
+    display: inline-block;
+    padding: 0 0.45rem;
+    border: 1px solid color-mix(in srgb, var(--primary) 45%, var(--card-border));
+    border-radius: 999px;
+    color: var(--body-fg);
+    background: var(--card-bg);
+    font-size: 0.75rem;
+    line-height: 1.5;
+    white-space: nowrap;
+}
+.dash-link-chip { margin-right: 0.35rem; }
+/* On each card while arranging: ← the channel it listens to, the one it sends on →. */
+.dash-cell-linkbadges { display: none; gap: 4px; position: absolute; left: 8px; bottom: 6px; z-index: 3; flex-wrap: wrap; max-width: calc(100% - 16px); }
+.dash-editing .dash-cell-linkbadges { display: inline-flex; }
+.dash-link-badge { cursor: help; }
+.dash-link-badge--sends { background: color-mix(in srgb, var(--primary) 18%, var(--card-bg)); }
+.dash-link-badge:focus-visible { outline: 2px solid var(--primary); outline-offset: 1px; }
+/* Hovering a badge or a panel chip: the cards on that channel, outlined. */
+.dash-editing .dash-cell.is-link-lit { border-style: solid; border-color: var(--primary); box-shadow: 0 0 0 2px color-mix(in srgb, var(--primary) 35%, transparent); }
+.dash-link-chip.is-link-lit, .dash-link-badge.is-link-lit { border-color: var(--primary); }
 .dash-edit-band strong { color: var(--body-fg); }
 .dash-editing-page .dash-edit-band { display: flex; }
 .dash-edit-band .dash-edit-bar { display: inline-flex; }
@@ -2019,6 +2076,8 @@ a.pl-step:visited {
 .pl-player.is-fullscreen { padding: 1rem 1.25rem; overflow: auto; background: var(--body-bg); }
 .pl-player.is-fullscreen .pl-bar,
 body.pl-kiosk .pl-bar { top: 0; }
+body.pl-kiosk .main-container { padding-top: 0; }   /* the room kept for the top bar it doesn't have */
+body.pl-kiosk .cookie-banner { display: none; }
 body.pl-kiosk .main-content { margin-left: 0; padding-top: 0; }
 body.pl-kiosk .content-wrapper { max-width: none; padding: 1rem 1.25rem; }
 .pl-kiosk-exit { margin: 0; text-align: right; font-size: 0.76rem; }
@@ -2704,7 +2763,7 @@ button.gl-figure:focus-visible { outline: 2px solid var(--primary); outline-offs
     .gl-table th.gl-col-change, .gl-table td.gl-change { display: none; }
 }
 @media (max-width: 640px) {
-    .gl-summary { grid-template-columns: 1fr; padding: 1.1rem; }
+    .gl-summary { grid-template-columns: minmax(0, 1fr); padding: 1.1rem; }
     .gl-table, .gl-table tbody { display: block; }
     .gl-table colgroup, .gl-table thead { display: none; }
     .gl-row {
@@ -2843,7 +2902,7 @@ span.gl-card-value { cursor: default; }
 .gla-actions { display: flex; gap: 0.5rem; }
 .gla-done { display: flex; align-items: center; gap: 0.5rem; font-size: 0.95rem; }
 .gla-done .gl-icon { --gl-c: var(--success-fg); width: 1.3rem; height: 1.3rem; }
-@media (max-width: 520px) { .gla-grid { grid-template-columns: 1fr; } }
+@media (max-width: 520px) { .gla-grid { grid-template-columns: minmax(0, 1fr); } }
 
 /* My dashboards: cards or a table (?view=table) — the table's headers sort
    (?ordering=) and its columns resize (table-resize.js) */
@@ -3262,6 +3321,29 @@ a.cc-name::after { content: ""; position: absolute; inset: 0; }
 .cb-links-grid { display: flex; flex-wrap: wrap; gap: 0.6rem 1.1rem; margin-top: 0.35rem; }
 .cb-links-grid .mb-field { flex: 1 1 12rem; max-width: 18rem; margin-bottom: 0; }
 .cb-link-to-label { margin-top: 0.35rem; font-size: 0.82rem; color: var(--body-quiet-color); }
+/* What a channel name reaches, under its field; a name nothing answers is a warning. */
+.cb-link-status { margin-top: 0.3rem; }
+.cb-link-status.is-warning { color: var(--warning-fg); }
+/* Send clicks: the switch beside its label, the name under the help. */
+.cb-link-send { display: grid; grid-template-columns: auto 1fr; column-gap: 0.5rem; align-items: center; }
+.cb-link-send > label { grid-column: 2; grid-row: 1; margin: 0; }
+.cb-link-send > input[type="checkbox"] { grid-column: 1; grid-row: 1; margin: 0; }
+.cb-link-send > :not(label):not(input[type="checkbox"]) { grid-column: 1 / -1; }
+.cb-links-block select + input, .cb-link-send .mb-help + input { margin-top: 0.35rem; }
+.cb-link-map-body { display: flex; flex-direction: column; gap: 0.3rem; }
+.cb-link-map-body[hidden], .cb-link-map-toggle[hidden], .cb-links-block [hidden] { display: none; }
+.cb-link-map-toggle {
+    border: 0;
+    padding: 0;
+    background: none;
+    color: var(--primary);
+    font: inherit;
+    font-size: 0.85rem;
+    cursor: pointer;
+    text-decoration: underline;
+    text-underline-offset: 2px;
+}
+.cb-link-map-toggle:focus-visible { outline: 2px solid var(--primary); outline-offset: 2px; }
 
 /* the builder's links editor (a "links" option: the menu card) */
 .cb-links-label { display: block; margin-bottom: 0.35rem; font-weight: 500; }
@@ -3319,3 +3401,225 @@ a.cc-name::after { content: ""; position: absolute; inset: 0; }
 /* {% card %}: one saved card on its own, outside a dashboard's grid. */
 .dash-embed-card { display: flex; flex-direction: column; }
 .dash-embed-card > .dash-cell-body { flex: 1; }
+
+/* A card's own link to a page (options.more), at its foot, right-aligned:
+   boards.render_cell draws it after the card, in any design. */
+.dash-cell-body > .dash-more,
+.dash-cell-body > .dash-more:link,
+.dash-cell-body > .dash-more:visited {
+    flex: none;
+    align-self: flex-end;
+    margin-top: auto;
+    display: inline-flex;
+    align-items: center;
+    gap: 0.25rem;
+    padding: 0.3rem 0.9rem 0.6rem;
+    font-size: 0.8125rem;
+    font-weight: 600;
+    color: var(--link-color);
+    text-decoration: none;
+}
+.dash-cell-body > .dash-more:hover { color: var(--link-hover); text-decoration: underline; }
+.dash-cell-body > .dash-more svg { width: 0.9rem; height: 0.9rem; fill: currentColor; transition: transform 0.15s ease; }
+.dash-cell-body > .dash-more:hover svg { transform: translateX(2px); }
+@media (prefers-reduced-motion: reduce) { .dash-cell-body > .dash-more svg { transition: none; } }
+
+/* ── the dashboard page's header controls (includes/dashboard_controls.html) ──
+   One row: how fresh the cards are, then Edit layout and a ⋯ menu holding
+   what comes up less often. The menu is a <details>; it drops below its
+   button, right-aligned with it, and borrows the card menu's look (.dash-menu). */
+.dash-actions { gap: 0.4rem; }
+.dash-fresh-auto { margin-left: -0.3rem; }
+.dash-icon-btn {
+    display: inline-flex; align-items: center; justify-content: center;
+    width: 1.75rem; height: 1.75rem; padding: 0; border: 0; border-radius: 6px;
+    background: none; color: var(--body-quiet-color); cursor: pointer;
+}
+.dash-icon-btn svg { width: 1.05rem; height: 1.05rem; fill: currentColor; }
+.dash-icon-btn:hover { color: var(--primary); background: color-mix(in srgb, var(--body-fg) 8%, transparent); }
+.dash-icon-btn:focus-visible { outline: 2px solid var(--input-focus-border); outline-offset: 1px; }
+.dash-more-menu { position: relative; }
+.dash-more-menu > summary { list-style: none; cursor: pointer; }
+.dash-more-menu > summary::-webkit-details-marker { display: none; }
+.dash-more-toggle { display: inline-flex; align-items: center; justify-content: center; min-width: 2.25rem; }
+.dash-more-toggle svg { width: 1.1rem; height: 1.1rem; fill: currentColor; }
+.dash-more-menu[open] > .dash-more-toggle { color: var(--primary); border-color: var(--primary); }
+.dash-header-menu {
+    position: absolute;
+    top: calc(100% + 6px);
+    right: 0;
+    min-width: 12rem;
+    display: flex;
+    flex-direction: column;
+}
+.dash-header-menu > a,
+.dash-header-menu > a:link,
+.dash-header-menu > a:visited,
+.dash-header-menu > button,
+.dash-header-menu > .dash-archive-form > button {
+    display: block;
+    width: 100%;
+    box-sizing: border-box;
+    padding: 0.45rem 0.65rem;
+    border: 0;
+    border-radius: 6px;
+    background: none;
+    color: var(--body-fg);
+    font: inherit;
+    font-size: 0.86rem;
+    text-align: left;
+    text-decoration: none;
+    white-space: nowrap;
+    cursor: pointer;
+}
+.dash-header-menu > a:hover,
+.dash-header-menu > a:focus-visible,
+.dash-header-menu > button:hover,
+.dash-header-menu > button:focus-visible,
+.dash-header-menu > .dash-archive-form > button:hover,
+.dash-header-menu > .dash-archive-form > button:focus-visible { background: color-mix(in srgb, var(--body-fg) 8%, var(--card-bg)); outline: none; }
+.dash-header-menu > hr { margin: 0.3rem 0.2rem; border: 0; border-top: 1px solid var(--card-border); }
+.dash-header-menu > hr:first-child, .dash-header-menu > hr + hr { display: none; }
+.dash-header-menu > .dash-archive-form { display: block; }
+@media (max-width: 640px) { .dash-header-menu { right: auto; left: 0; } }
+
+/* ── the wall screen (body.dash-wall: ?kiosk=1, or Full screen) ──────────
+   The dashboard alone: no site menus, header, period bar or card menus; a
+   slim strip on top; the cards fill the screen (dashboard.js sizes the
+   grid's rows to it). */
+.dash-wall-bar { display: none; }
+body.dash-wall .topbar,
+body.dash-wall .sidebar,
+body.dash-wall .site-footer,
+body.dash-wall .page-header-bleed,
+body.dash-wall .dash-toolbar,
+body.dash-wall .dash-cell-more,
+body.dash-wall .dash-cell-linked,
+body.dash-wall .cookie-banner,
+body.dash-wall .skip-link { display: none !important; }
+body.dash-wall .main-container { padding-top: 0; }   /* the room kept for the top bar */
+body.dash-wall .main-content { margin-left: 0; padding-top: 0; }
+body.dash-wall .content-wrapper { max-width: none; padding: 0.6rem 0.9rem 0.75rem; }
+body.dash-wall { background: var(--body-bg); }
+body.dash-wall .dash-wall-bar {
+    display: flex;
+    align-items: baseline;
+    gap: 0.9rem;
+    padding: 0.15rem 0.35rem 0.6rem;
+}
+.dash-wall-bar .dash-spacer { flex: 1; }
+.dash-wall-name { font-size: 1.15rem; font-weight: 650; color: var(--body-fg); }
+.dash-wall-period { font-size: 0.9rem; color: var(--body-quiet-color); }
+.dash-wall-updated { font-size: 0.82rem; color: var(--text-muted); }
+.dash-wall-clock {
+    font-size: 1.15rem;
+    font-weight: 600;
+    font-variant-numeric: tabular-nums;
+    color: var(--body-fg);
+}
+/* Exit: quiet until someone reaches for it (the strip is read from across a room) */
+.dash-wall-exit,
+a.dash-wall-exit:link,
+a.dash-wall-exit:visited {
+    padding: 0.2rem 0.6rem;
+    border: 1px solid var(--card-border);
+    border-radius: 6px;
+    background: none;
+    color: var(--body-quiet-color);
+    font: inherit;
+    font-size: 0.78rem;
+    text-decoration: none;
+    cursor: pointer;
+    opacity: 0.55;
+    transition: opacity 0.15s ease;
+}
+.dash-wall-exit:hover,
+.dash-wall-exit:focus-visible { opacity: 1; color: var(--body-fg); border-color: var(--body-quiet-color); }
+/* the pointer hides after a few still seconds, and comes back when it moves */
+body.dash-wall.is-idle,
+body.dash-wall.is-idle * { cursor: none !important; }
+body.dash-wall.is-idle .dash-wall-exit { opacity: 0; }
+@media (prefers-reduced-motion: reduce) { .dash-wall-exit { transition: none; } }
+
+/* the player's pace: seconds per dashboard for this session (playlist_player.html),
+   a pill the height of the bar's round buttons, beside Full screen */
+.pl-pace {
+    position: relative;
+    display: inline-flex;
+    align-items: center;
+    height: 2.1rem;
+    margin-left: auto;
+    border: 1px solid var(--card-border);
+    border-radius: 999px;
+    color: var(--body-quiet-color);
+}
+.pl-pace:hover, .pl-pace:focus-within { border-color: var(--primary); color: var(--primary); }
+/* the playlist's own times: quiet; a pace of this tab's own: the accent, so it's plain it isn't the usual */
+.pl-pace:not(.is-changed) select { color: var(--body-quiet-color); }
+.pl-pace.is-changed { border-color: var(--primary); color: var(--primary); background: var(--accent-band-bg); }
+.pl-pace.is-changed select { color: var(--primary); font-weight: 650; }
+.pl-pace svg { position: absolute; left: 0.6rem; width: 1rem; height: 1rem; fill: currentColor; pointer-events: none; }
+.pl-pace select {
+    appearance: none;
+    -webkit-appearance: none;
+    height: 100%;
+    min-height: 0;
+    padding: 0 1.6rem 0 2rem;
+    border: 0;
+    border-radius: 999px;
+    background: transparent;
+    color: var(--body-fg);
+    font: inherit;
+    font-size: 0.82rem;
+    font-feature-settings: "tnum";
+    cursor: pointer;
+}
+.pl-pace::after {
+    content: "";
+    position: absolute;
+    right: 0.7rem;
+    width: 0.35rem;
+    height: 0.35rem;
+    border-right: 1.5px solid currentColor;
+    border-bottom: 1.5px solid currentColor;
+    transform: translateY(-25%) rotate(45deg);
+    pointer-events: none;
+}
+.pl-pace select:focus-visible { outline: 2px solid var(--primary); outline-offset: 2px; }
+.pl-pace select option { color: var(--body-fg); background: var(--card-bg); }
+
+/* What a card means, and the dashboard's own help: an ⓘ whose text shows on hover or
+   focus (about-info.js). The card's sits left of its ⋯ and stays visible, so a reader
+   knows there's something to read; the dashboard's sits beside its title. */
+.dash-cell-about,
+.dash-about {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    padding: 0;
+    border: 0;
+    border-radius: 999px;
+    background: none;
+    color: var(--body-quiet-color);
+    cursor: help;
+}
+.dash-cell-about svg, .dash-about svg { fill: currentColor; }
+.dash-cell-about:hover, .dash-cell-about:focus-visible,
+.dash-about:hover, .dash-about:focus-visible { color: var(--primary); }
+.dash-cell-about:focus-visible, .dash-about:focus-visible { outline: 2px solid var(--primary); outline-offset: 1px; }
+.dash-cell-about {
+    position: absolute;
+    top: 6px;
+    right: calc(6px + 1.75rem + 2px);
+    z-index: 3;
+    width: 1.75rem;
+    height: 1.75rem;
+}
+.dash-cell-about svg { width: 1rem; height: 1rem; }
+.dash-about { width: 1.6rem; height: 1.6rem; }
+.dash-about svg { width: 1.15rem; height: 1.15rem; }
+.dash-editing .dash-cell-about { display: none; }
+/* An embedded card has no ⋯: its ⓘ takes the corner, and the top row keeps the usual room. */
+.dash-embed-cell .dash-cell-about { right: 6px; }
+.dash-embed-cell.has-about { --dash-top-room: 2.5rem; }
+body.dash-wall .dash-cell-about { opacity: 0.6; }

@@ -68,7 +68,6 @@
         var clearedNote = document.getElementById("cb-cleared");
         var switchedNote = document.getElementById("cb-source-switched");
         var optionsBox = document.getElementById("cb-options");
-        var noOptions = document.getElementById("cb-no-options");
         var optionsInput = form.querySelector('[name="options"]');
         var preview = document.getElementById("cb-preview");
         var frame = document.getElementById("cb-frame");
@@ -521,16 +520,20 @@
             var names = (t.options || []).map(function (s) { return s.name; });
             if (t.stylable) names.push("style", "thresholds");   // the shared styling (Style it)
             if (t.drillable) names.push("drilldown");            // Drill-down
-            if (t.needs_metric) names.push("publish", "listen");  // Linked cards
-            else if (t.publishes) names.push("publish");
+            // Linked cards: Send clicks to only on a design that can send (t.publishes,
+            // components.can_publish), so a pie switched to a single stat sets its
+            // channel aside rather than keeping one no field shows and Save refuses
+            // (T4-2). A card stored with one on such a design loses it the same way.
+            if (t.publishes) names.push("publish");
+            if (t.needs_metric) names.push("listen");
+            names.push("more");                                  // a link to a page: any design
             Object.keys(options).forEach(function (k) { if (names.indexOf(k) < 0) { stash[k] = options[k]; delete options[k]; } });
             (t.options || []).forEach(function (spec) {
                 if (options[spec.name] == null && stashed(spec) != null) options[spec.name] = stashed(spec);
             });
-            ["style", "thresholds", "drilldown"].forEach(function (k) {
+            ["style", "thresholds", "drilldown", "publish", "listen", "more"].forEach(function (k) {
                 if (names.indexOf(k) >= 0 && options[k] == null && stash[k] != null) options[k] = stash[k];
             });
-            noOptions.hidden = !!(t.options || []).length;
             (t.options || []).forEach(function (spec) {
                 var id = "cb-opt-" + spec.name;
                 var wrap = el("div", { class: "mb-field" });
@@ -647,7 +650,61 @@
                 }
             });
             renderLinks(t);
+            renderMore();
             writeOptions();
+        }
+
+        // -- A link to a page at the card's foot: options.more = {url, label?, new_tab?} --
+        // Any design. Folded away until it's used; a blank address removes it.
+        // Checked on save (components.clean_more_link): a page of this site
+        // (/…) or an http(s) address.
+        var moreOpen = null;
+        function renderMore() {
+            var more = options.more || {};
+            var box = el("details", { class: "cb-opt--wide cb-links-block cb-more-block" });
+            var state = el("span", { class: "cb-links-state" }, more.url ? "on" : "off");
+            var summary = el("summary", { class: "cb-opt-label" }, "Link to a page ");
+            summary.appendChild(state);
+            box.appendChild(summary);
+            box.open = moreOpen == null ? !!more.url : moreOpen;
+            box.addEventListener("toggle", function () { moreOpen = box.open; });
+            var row = el("div", { class: "cb-links-grid" });
+            var field = function (labelText, input, help) {
+                var f = el("div", { class: "mb-field" });
+                f.appendChild(el("label", { for: input.id }, labelText));
+                f.appendChild(input);
+                if (help) f.appendChild(el("p", { class: "mb-help" }, help));
+                row.appendChild(f);
+            };
+            var url = el("input", { id: "cb-more-url", type: "text", inputmode: "url", class: "vTextField", placeholder: "/smallstack/reports/weekly/ or https://…", maxlength: "500", autocomplete: "off" });
+            url.value = more.url || "";
+            var label = el("input", { id: "cb-more-label", type: "text", class: "vTextField", placeholder: "More", maxlength: "40" });
+            label.value = more.label || "";
+            var tab = el("input", { id: "cb-more-tab", type: "checkbox" });
+            tab.checked = !!more.new_tab;
+            field("Address", url, "A page of this site (/…) or an http(s) address. Shown at the foot of the card; blank, there's no link.");
+            field("Link text", label, "Optional: \"More\" when blank. \"Next\" or \"Full report\" work too.");
+            var win = el("label", { class: "plf-check cb-links-win" });
+            win.appendChild(tab);
+            win.appendChild(el("span", {}, " Open in a new tab"));
+            row.appendChild(win);
+            var sync = function () {
+                var u = url.value.trim();
+                if (!u) delete options.more;
+                else {
+                    var next = { url: u };
+                    if (label.value.trim()) next.label = label.value.trim();
+                    if (tab.checked) next.new_tab = true;
+                    options.more = next;
+                }
+                state.textContent = u ? "on" : "off";
+                writeOptions();
+                schedulePreview();
+            };
+            [url, label].forEach(function (i) { i.addEventListener("change", sync); });
+            tab.addEventListener("change", sync);
+            box.appendChild(row);
+            optionsBox.appendChild(box);
         }
 
         // -- Linked cards: a click here narrows another card, or this one listens --
@@ -682,53 +739,261 @@
                 row.appendChild(f);
                 return f;
             };
-            var clean = function (v) { return v.trim().toLowerCase().replace(/[^a-z0-9_-]+/g, "-").replace(/^-+|-+$/g, "").slice(0, 40); };
-            if (t.publishes && !t.shows_rows) {
-                var pub = el("input", { id: "cb-link-publish", type: "text", class: "vTextField", placeholder: "e.g. day", maxlength: "40" });
+            // A line under a field saying what the name it holds reaches, or what's wrong.
+            var statusLine = function (f) {
+                var p = el("p", { class: "mb-help cb-link-status", "aria-live": "polite" });
+                p.hidden = true;
+                f.appendChild(p);
+                return function (said) {
+                    p.hidden = !said;
+                    p.textContent = said ? said[1] : "";
+                    p.classList.toggle("is-warning", !!said && said[0] === "warn");
+                };
+            };
+            // Send: a switch, and the name it sends on. Switched on, the name starts
+            // from the column a click filters (a pie by method sends on "method"),
+            // so a card over the same data listens with no column to match.
+            if (t.publishes) {
+                var on = el("input", { id: "cb-link-send", type: "checkbox" });
+                on.checked = !!options.publish;
+                var pub = el("input", { id: "cb-link-publish", type: "text", class: "vTextField", maxlength: "40", list: "cb-link-heard", autocomplete: "off", "aria-label": "Channel name" });
                 pub.value = options.publish || "";
-                pub.addEventListener("change", function () {
+                pub.hidden = !on.checked;
+                row.appendChild(channelList("cb-link-heard", "listeners", "heard by "));
+                var pubField = field("Send clicks to other cards", on, t.needs_metric
+                    ? "A click on a group, bar or bucket narrows the cards listening, instead of opening its rows. They listen by this name:"
+                    : "A click on a day narrows the cards listening to that day, on their own date column. They listen by this name:");
+                pubField.classList.add("cb-link-send");
+                pubField.appendChild(pub);
+                var pubSays = statusLine(pubField);
+                var pubSync = function () {
                     var v = clean(pub.value);
                     pub.value = v;
-                    if (v) options.publish = v; else delete options.publish;
+                    if (on.checked && v) options.publish = v; else delete options.publish;
+                    pubSays(on.checked ? publishStatus(v) : null);
                     writeLinks();
+                };
+                on.addEventListener("change", function () {
+                    pub.hidden = !on.checked;
+                    if (on.checked && !pub.value) pub.value = suggestedChannel(t);
+                    pubSync();
                 });
-                field("Send clicks to", pub, t.needs_metric
-                    ? "A click on a group, bar or bucket narrows the cards listening here, instead of opening its rows."
-                    : "A click on a day narrows the cards listening here to that day: their own date column, unless they say otherwise.");
+                pub.addEventListener("change", pubSync);
+                pubSays(on.checked ? publishStatus(pub.value) : null);
             }
             if (!t.needs_metric) { box.appendChild(row); optionsBox.appendChild(box); return; }   // sends only; nothing of its own to narrow
+            // Listen: pick a card, not a name. One that sends (its channel), one
+            // here that could (data.idle_senders: saving switches it on, through
+            // the dashboard page — form.dataset.wire), or a name typed.
             var listen = options.listen || {};
             var mapping = listen.map || {};
             var theirs = Object.keys(mapping)[0] || "";
-            var lis = el("input", { id: "cb-link-listen", type: "text", class: "vTextField", placeholder: "e.g. day", maxlength: "40" });
-            lis.value = listen.channel || "";
-            var from = el("input", { id: "cb-link-from", type: "text", class: "vTextField", placeholder: "their column", maxlength: "60" });
-            from.value = theirs;
+            var pick = el("select", { id: "cb-link-pick", class: "vTextField" });
+            pick.appendChild(el("option", { value: "" }, "Nothing: show everything"));
+            var sending = el("optgroup", { label: data.on_dashboard ? "Cards on this dashboard that send clicks" : "Cards that send clicks" });
+            (data.channels || []).forEach(function (c) {
+                var senders = reach(c.senders || []);
+                if (!senders.length) return;
+                var col = senders.map(function (x) { return x.column; }).filter(Boolean)[0];
+                sending.appendChild(el("option", { value: "ch:" + c.channel }, who(senders) + (col ? " — a " + col : "") + " (“" + c.channel + "”)"));
+            });
+            if (sending.children.length) pick.appendChild(sending);
+            var idle = el("optgroup", { label: "Cards here that could send (saving turns it on)" });
+            (data.idle_senders || []).forEach(function (c) {
+                idle.appendChild(el("option", { value: "wire:" + c.id }, c.name + (c.column ? " — a " + c.column : "") + " (“" + c.channel + "”)"));
+            });
+            if (idle.children.length) pick.appendChild(idle);
+            pick.appendChild(el("option", { value: "other" }, "Other channel name…"));
+            var lis = el("input", { id: "cb-link-listen", type: "text", class: "vTextField", placeholder: "channel name", maxlength: "40", list: "cb-link-sent", autocomplete: "off", "aria-label": "Channel name" });
+            row.appendChild(channelList("cb-link-sent", "senders", "sent by "));
+            if (listen.channel) {
+                var known = pick.querySelector('option[value="ch:' + CSS.escape(listen.channel) + '"]');
+                if (known) pick.value = "ch:" + listen.channel;
+                else { pick.value = "other"; lis.value = listen.channel; }
+            }
+            lis.hidden = pick.value !== "other";
+            var lisField = field("Narrowed by clicks on", pick, "This card shows only what's clicked there.");
+            lisField.appendChild(lis);
+            var lisSays = statusLine(lisField);
+            // Match: only when the sender filters a column this card's data names
+            // differently. Folded away until it's needed or set.
+            var from = el("select", { id: "cb-link-from", class: "vTextField" });
             var to = el("select", { id: "cb-link-to", class: "vTextField" });
+            var mine = null;   // this card's columns, once its schema is in
+            var mapField = el("div", { class: "mb-field cb-link-map" });
+            var mapToggle = el("button", { type: "button", class: "btn-link cb-link-map-toggle", "aria-expanded": "false" }, "Match a different column…");
+            var mapBody = el("div", { class: "cb-link-map-body" });
+            mapBody.appendChild(el("label", { for: "cb-link-from" }, "The column they filter"));
+            mapBody.appendChild(from);
+            mapBody.appendChild(el("label", { for: "cb-link-to", class: "cb-link-to-label" }, "…is this card's column"));
+            mapBody.appendChild(to);
+            mapField.appendChild(mapToggle);
+            mapField.appendChild(mapBody);
+            row.appendChild(mapField);
+            var mapSays = statusLine(mapField);
+            var showMap = function (open) {
+                mapBody.hidden = !open;
+                mapToggle.hidden = open;
+                mapToggle.setAttribute("aria-expanded", open ? "true" : "false");
+            };
+            showMap(!!theirs);
+            mapToggle.addEventListener("click", function () { showMap(true); from.focus(); });
+            var channel = function () {
+                if (pick.value === "other") return clean(lis.value);
+                if (pick.value.indexOf("ch:") === 0) return pick.value.slice(3);
+                var w = idleSender(pick.value.slice(5));
+                return w ? w.channel : "";
+            };
+            // The columns a click there filters: what "the column they filter" offers.
+            var fillFrom = function (ch) {
+                var keep = from.value || theirs;
+                var cols = sentColumns(ch);
+                var w = pick.value.indexOf("wire:") === 0 && idleSender(pick.value.slice(5));
+                if (w && w.column) cols = [w.column];
+                if (keep && cols.indexOf(keep) < 0) cols = [keep].concat(cols);
+                from.replaceChildren(el("option", { value: "" }, cols.length ? "None: the same name" : "Pick who it listens to first"));
+                cols.forEach(function (c) { from.appendChild(el("option", { value: c }, c)); });
+                from.value = keep;
+                return cols;
+            };
+            var check = function () {
+                var ch = channel();
+                var w = pick.value.indexOf("wire:") === 0 && idleSender(pick.value.slice(5));
+                lisSays(w ? ["ok", "Saving also switches on sending clicks from " + w.name + ", on “" + w.channel + "”."] : listenStatus(ch));
+                mapField.hidden = !ch;
+                fillFrom(ch);
+                var said = mapStatus(ch, from.value, to.value, mine, w ? [w.column] : null);
+                // Their column missing from this card's data: open the match on it.
+                if (said && said[0] === "warn" && mapBody.hidden) {
+                    showMap(true);
+                    var gone = said[2];
+                    if (gone && !from.value) { from.value = gone; said = mapStatus(ch, from.value, to.value, mine, w ? [w.column] : null); }
+                }
+                mapSays(said);
+            };
             var sync = function () {
-                var ch = clean(lis.value);
-                lis.value = ch;
+                lis.hidden = pick.value !== "other";
+                if (pick.value === "other") lis.value = clean(lis.value);
+                check();
+                var ch = channel();
+                var w = pick.value.indexOf("wire:") === 0 && idleSender(pick.value.slice(5));
+                if (form) { if (w) form.dataset.wire = JSON.stringify({ id: w.id, channel: w.channel }); else delete form.dataset.wire; }
                 if (!ch) { delete options.listen; writeLinks(); return; }
                 var next = { channel: ch };
-                if (from.value.trim() && to.value) { next.map = {}; next.map[from.value.trim()] = to.value; }
+                if (from.value && to.value) { next.map = {}; next.map[from.value] = to.value; }
                 options.listen = next;
                 writeLinks();
             };
-            [lis, from, to].forEach(function (x) { x.addEventListener("change", sync); });
-            field("Listen to", lis, CHANNEL_HELP + " This card shows only what the other card's click selects.");
-            var mapField = field("Match their column", from, "Only when the cards read different data: the column the other card filters (a calendar sends date)…");
-            mapField.appendChild(el("label", { for: "cb-link-to", class: "cb-link-to-label" }, "…to this card's column"));
-            mapField.appendChild(to);
-            allColumns(function (cols) {
-                to.appendChild(el("option", { value: "" }, "The same name"));
+            [pick, lis, from, to].forEach(function (x) { x.addEventListener("change", sync); });
+            filterColumns(function (cols) {
+                mine = cols;
+                to.appendChild(el("option", { value: "" }, "Pick a column"));
                 cols.forEach(function (c) {
                     var o = el("option", { value: c.name }, c.label || c.name);
                     if (mapping[theirs] === c.name) o.selected = true;
                     to.appendChild(o);
                 });
+                check();
             });
+            check();
             box.appendChild(row);
             optionsBox.appendChild(box);
+        }
+        function clean(v) { return v.trim().toLowerCase().replace(/[^a-z0-9_-]+/g, "-").replace(/^[-_]+|[-_]+$/g, "").slice(0, 40); }
+        function idleSender(id) {
+            return (data.idle_senders || []).filter(function (c) { return c.id === id; })[0] || null;
+        }
+        // The name Send clicks starts from: the column a click filters (the
+        // split, else the period column; a calendar's day is "date"), made
+        // unique among the channels in use here unless this card already holds it.
+        function suggestedChannel(t) {
+            var col = "date";
+            if (t.needs_metric) {
+                var src = currentSource();
+                var pf = src && (src.inline ? periodFieldInput.value : ((src.definition || {}).period_field || ""));
+                col = options.dimension || pf || "clicks";
+            }
+            var base = clean(col) || "clicks", name = base, n = 2;
+            var taken = function (x) { var c = CHANNELS[x]; return c && reach((c.senders || []).concat(c.listeners || [])).length; };
+            while (taken(name)) { name = base.slice(0, 37) + "-" + n; n += 1; }
+            return name;
+        }
+
+        // -- what the Linked cards fields know: the channels in use ---------------
+        // data.channels (dashboard_tags._channels_for): every channel on the
+        // dashboards and saved cards this person can see, its senders (with the
+        // column each sends) and listeners; "here" marks a card on the dashboard
+        // the Edit card dialog was opened from (data.on_dashboard).
+        var CHANNELS = {};
+        (data.channels || []).forEach(function (c) { CHANNELS[c.channel] = c; });
+        function who(list) {
+            var names = list.map(function (x) { return x.name; });
+            if (names.length <= 2) return names.join(" and ");
+            return names.slice(0, 2).join(", ") + " and " + (names.length - 2) + " more";
+        }
+        function channelList(id, end, lead) {
+            var dl = el("datalist", { id: id });
+            (data.channels || []).forEach(function (c) {
+                var ends = c[end] || [];
+                if (end === "senders" && !ends.length) return;   // nothing to hear on it yet
+                var here = ends.filter(function (x) { return x.here; });
+                var label = ends.length ? lead + who(here.length ? here : ends) + (here.length ? " (this dashboard)" : "") : "used by no card yet";
+                dl.appendChild(el("option", { value: c.channel, label: label }));
+            });
+            return dl;
+        }
+        // On a dashboard, the cards on it are the ones a click reaches; elsewhere, any.
+        function reach(list) {
+            var here = list.filter(function (x) { return x.here; });
+            return data.on_dashboard ? here : list;
+        }
+        function sentColumns(ch) {
+            var c = CHANNELS[ch];
+            if (!c) return [];
+            var senders = reach(c.senders).length ? reach(c.senders) : c.senders;
+            var seen = {};
+            // A card that listens and sends passes on what it was sent too (s.also).
+            var cols = [];
+            senders.forEach(function (s) { cols.push(s.column); (s.also || []).forEach(function (c) { cols.push(c); }); });
+            return cols.filter(function (col) {
+                if (!col || seen[col]) return false;
+                seen[col] = true;
+                return true;
+            });
+        }
+        function listenStatus(ch) {
+            if (!ch) return null;
+            var senders = (CHANNELS[ch] || {}).senders || [];
+            var reached = reach(senders);
+            if (reached.length) return ["ok", "Sent by " + who(reached) + (data.on_dashboard ? " on this dashboard." : ".")];
+            var fix = " Check the name, or switch on Send clicks on a card and name it “" + ch + "”.";
+            if (senders.length) return ["warn", "No card on this dashboard sends on “" + ch + "”; " + who(senders) + " does, elsewhere." + fix];
+            return ["warn", "No card sends on “" + ch + "” yet." + fix];
+        }
+        function publishStatus(ch) {
+            if (!ch) return null;
+            var listeners = (CHANNELS[ch] || {}).listeners || [];
+            var reached = reach(listeners);
+            if (reached.length) return ["ok", "Heard by " + who(reached) + (data.on_dashboard ? " on this dashboard." : ".")];
+            return ["ok", "No card listens on “" + ch + "” yet: in another card's Linked cards, pick this one under Narrowed by clicks on."];
+        }
+        // A match needs both columns: one half alone matches nothing and isn't
+        // saved, so say so. With no match, check what the senders send against
+        // this card's columns (a day lands on the period column).
+        function mapStatus(ch, theirs, mineCol, cols, sent) {
+            if (!ch) return null;
+            if (mineCol && !theirs) return ["warn", "Pick the column they filter too: on its own, this card's column matches nothing and isn't saved."];
+            if (theirs && !mineCol) return ["warn", "Pick this card's column for “" + theirs + "”, or set the column they filter back to None: a match needs both."];
+            if (!cols) return null;
+            var have = {};
+            cols.forEach(function (c) { have[c.name] = true; });
+            var src = currentSource();
+            var hasPeriod = !!src && src.caps.indexOf("date") >= 0;
+            // Every column the slice carries but the one matched: a chained sender's too.
+            var missing = (sent || sentColumns(ch)).filter(function (c) { return c && c !== theirs && !have[c] && !(c === "date" && hasPeriod); });
+            if (!missing.length) return null;
+            if (theirs) return ["warn", "The slice also filters " + missing.join(", ") + ", which this card's data can't filter: a click will show an error here."];
+            return ["warn", "They filter " + missing.join(", ") + ", which this card's data doesn't have: pick the column of this card's that means the same.", missing[0]];
         }
 
         // -- Style it: the shared card styling (components.CARD_STYLE) ----------
@@ -997,6 +1262,18 @@
             schemaFor(key, function (schema) {
                 fullSchema[key] = ((schema && schema.columns) || []).filter(function (c) { return !c.computed; });
                 done(fullSchema[key]);
+            });
+        }
+        // What a slice sent to this card can land on: the dataset's filters, not
+        // every column (a log line can't be filtered; listen.map refuses it, T2-5).
+        var filterSchema = {};
+        function filterColumns(done) {
+            var key = datasetKey();
+            if (!key) { done([]); return; }
+            if (filterSchema[key]) { done(filterSchema[key]); return; }
+            schemaFor(key, function (schema) {
+                filterSchema[key] = ((schema && schema.filters) || []).map(function (f) { return { name: f.name, label: f.label }; });
+                done(filterSchema[key]);
             });
         }
         function writeDrill() {

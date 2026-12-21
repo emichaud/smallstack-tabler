@@ -111,7 +111,8 @@ def _agg_func(agg: str, measure: Optional[str]) -> Any:
     if agg == "distinct" and measure:
         return Count(measure, distinct=True)
     if agg in ("count", "distinct") or not measure:
-        return Count("id")
+        # "pk", not "id": a model may name its key anything (game_id, a session key).
+        return Count("pk")
     return {"sum": Sum, "avg": Avg, "min": Min, "max": Max, "median": Median}[agg](measure)
 
 
@@ -426,9 +427,25 @@ class Dataset:
             takes_arg = False
         return fn(request) if takes_arg else fn()
 
+    def _shape(self) -> QuerySet:
+        """The dataset's queryset as built with no request, kept on its
+        definition: for what the dataset *is* (its model, the ``.values()``
+        keys it selects, its annotations and their types, its database), never
+        for rows. Every schema question used to call the dataset's function
+        again (35 calls for one number card, 169 for a 31-card dashboard page),
+        which costs seconds when the function builds a heavy query. Registration
+        is first-wins, so a definition never changes under its cache; a fresh
+        registry (a test's) makes fresh definitions. Rows always come from
+        :meth:`_queryset`, built afresh for each read."""
+        cached = getattr(self.dfn, "_shape_qs", None)
+        if cached is None:
+            cached = self._queryset()
+            self.dfn._shape_qs = cached  # type: ignore[attr-defined]
+        return cached
+
     @property
     def model(self) -> type[Model]:
-        return self._queryset().model
+        return self._shape().model
 
     # -- columns (DB-free) ---------------------------------------------------
 
@@ -456,6 +473,13 @@ class Dataset:
             return resolved
         return [(f.name, _model_field_type(model, f.name)) for f in model._meta.fields if not f.primary_key]
 
+    def role(self, name: str, typ: str) -> str:
+        """``"measure"`` for a number column, unless ``dimensions=`` names it;
+        else ``"dimension"``."""
+        if typ in _MEASURE_TYPES and name not in (self.dfn.dimensions or ()):
+            return "measure"
+        return "dimension"
+
     def free_text_columns(self) -> set[str]:
         """Filterable text columns holding free text: the declared
         ``free_text=`` ones, and every model ``TextField``. Each is a text box
@@ -478,7 +502,7 @@ class Dataset:
     def _values_keys(self) -> list[str]:
         """The model fields a ``.values(...)`` queryset selects (DB-free)."""
         try:
-            return list(getattr(self._queryset().query, "values_select", ()) or ())
+            return list(getattr(self._shape().query, "values_select", ()) or ())
         except Exception:  # noqa: BLE001 — a dataset that can't build lists what it declared
             return []
 
@@ -613,7 +637,7 @@ class Dataset:
         from django.db import models as _m
 
         try:
-            annotations = set(self._queryset().query.annotations)
+            annotations = set(self._shape().query.annotations)
         except Exception:  # noqa: BLE001
             annotations = set()
         out: dict[str, Callable[[Any], Any]] = {}
@@ -643,7 +667,7 @@ class Dataset:
         out: set[str] = set()
         annotations: dict[str, Any] = {}
         try:
-            annotations = dict(self._queryset().query.annotations)
+            annotations = dict(self._shape().query.annotations)
         except Exception:  # noqa: BLE001 — a dataset that can't build has no annotations to read
             logger.debug("Dataset %s couldn't build its queryset to read its columns", self.key, exc_info=True)
         for name in names:
@@ -784,6 +808,49 @@ class Dataset:
 
     # -- schema (may hit DB via _build_filter_meta's distinct-value probe) ----
 
+    def _column_entries(self) -> list[dict[str, Any]]:
+        """``schema()["columns"]``: no database, no filter widgets."""
+        model = self.model
+        units = self.dfn.units or {}
+        columns: list[dict[str, Any]] = [
+            {
+                "name": name,
+                "label": _label_for(model, name),
+                "type": typ,
+                "role": self.role(name, typ),
+                # Declared wins; else a guess from the name; else None.
+                "unit": units.get(name) or _infer_unit(name),
+            }
+            for name, typ in self.columns()
+        ]
+        # Declared ratio measures are computed, not real columns — surface them
+        # so builders offer them like any measure (role=measure, computed=true).
+        # A "percent" ratio is a percentage, so that's its unit by default.
+        for mname, spec in self.declared_measures().items():
+            columns.append(
+                {
+                    "name": mname,
+                    "label": mname.replace("_", " ").capitalize(),
+                    "type": spec["fmt"],
+                    "role": "measure",
+                    "computed": True,
+                    "unit": units.get(mname) or ("percent" if spec["fmt"] == "percent" else None),
+                }
+            )
+        return columns
+
+    def capabilities(self) -> frozenset[str]:
+        """What this dataset can feed (a date, a dimension, a measure…): the same
+        set as ``schema()["capabilities"]``, from its columns alone.
+
+        ``schema()`` also builds every filter widget, which reads distinct
+        values and counts from the rows: dozens of queries a dataset. Checking
+        whether a chart card fits its dataset needs none of that, and a
+        dashboard check runs once per card."""
+        from .capabilities import capabilities
+
+        return capabilities({"columns": self._column_entries()})
+
     def schema(self, request: HttpRequest | None = None) -> dict:
         """Typed columns (dimension vs measure) + filter widget metadata.
 
@@ -801,32 +868,7 @@ class Dataset:
 
         model = self.model
         cols = self.columns()
-        units = self.dfn.units or {}
-        columns: list[dict[str, Any]] = [
-            {
-                "name": name,
-                "label": _label_for(model, name),
-                "type": typ,
-                "role": "measure" if typ in _MEASURE_TYPES else "dimension",
-                # Declared wins; else a guess from the name; else None.
-                "unit": units.get(name) or _infer_unit(name),
-            }
-            for name, typ in cols
-        ]
-        # Declared ratio measures are computed, not real columns — surface them
-        # so builders offer them like any measure (role=measure, computed=true).
-        # A "percent" ratio is a percentage, so that's its unit by default.
-        for mname, spec in self.declared_measures().items():
-            columns.append(
-                {
-                    "name": mname,
-                    "label": mname.replace("_", " ").capitalize(),
-                    "type": spec["fmt"],
-                    "role": "measure",
-                    "computed": True,
-                    "unit": units.get(mname) or ("percent" if spec["fmt"] == "percent" else None),
-                }
-            )
+        columns = self._column_entries()
         date_types = {"date", "datetime"}
         # Each period with what it covers in words and the days it is right now
         # (inclusive, in the site's zone), so "last_7" and ">= today-7d" can't
@@ -921,7 +963,7 @@ class Dataset:
             "description": self.dfn.description,
             "columns": columns,
             "filters": filters,
-            "aggs": [a for a in _AGG_NAMES if a != "median" or median_supported(self._queryset().db)],
+            "aggs": [a for a in _AGG_NAMES if a != "median" or median_supported(self._shape().db)],
             # Rows carry a ``url`` key pointing at the object's page.
             "links": self.has_links(),
             # How a filter value is written: whole days, relative days, HH:MM…
@@ -1110,7 +1152,7 @@ class Dataset:
         from django.db import models as _m
 
         try:
-            annotation = self._queryset().query.annotations.get(name)
+            annotation = self._shape().query.annotations.get(name)
         except Exception:  # noqa: BLE001 — a dataset that can't build is not our problem here
             logger.debug("Dataset %s couldn't build its queryset to read %s", self.key, name, exc_info=True)
             return None
@@ -1379,7 +1421,7 @@ class Dataset:
         # The dataset's own queryset, emptied: a lookup on a computed column
         # names an annotation the bare model doesn't have (a FieldError → 500).
         try:
-            empty = self._queryset().none()
+            empty = self._shape().none()
         except Exception:  # noqa: BLE001 — a dataset that can't build: check against the model
             empty = self.model._default_manager.none()
         problems = []
@@ -2021,7 +2063,7 @@ class _ConfigAdapter:
         self._ds = ds
         self.model = ds.model
         self.ordering_fields = ds.column_names()
-        self.api_aggregate_fields = [name for name, typ in ds.columns() if typ in _MEASURE_TYPES]
+        self.api_aggregate_fields = [name for name, typ in ds.columns() if ds.role(name, typ) == "measure"]
 
     def _resolve_filter_fields(self) -> list[str]:
         return self._ds.filter_field_names()

@@ -80,7 +80,13 @@ playlists, reports, goal lists) has `tags` and `archived_at`.
 - **Duplicate** is the create form opened with `?from=<key or slug>`: the original's defining
   fields and tags, the name "… (copy)", visibility personal, nothing saved until Save. The
   original is untouched. `MetricCreateMixin.COPIED` and each `*DuplicateMixin.duplicate_fields`
-  say what's carried over. Over REST or MCP a duplicate is a get followed by a create.
+  say what's carried over (a dashboard's cards ride in the create page's hidden `layout`
+  field, and its miniature shows them). A dashboard's copy holds only the cards the person
+  can read, as the board page shows them: a card whose data they can't open is left out
+  (its definition never reaches the page), and so are a system board's widgets hidden from
+  them; a publish a card can't send isn't copied; a message says what was left out. A
+  copied layout the save refuses says why above the form. Over REST or MCP a duplicate is
+  a get followed by a create.
 
 **Finding by tag.** `models.tag_cloud(*querysets, current=)` is the tags in use with their row
 counts (any case counted together, the 30 most used, the current one always kept). The
@@ -169,7 +175,7 @@ omitting `visibility` on an edit keeps the current setting.
 `Dashboard.shared_with` (people by name) let others *open* a personal dashboard
 while its owner keeps editing it (`can_edit` unchanged; `can_view` and
 `visible_to` widen; `shared_with_me(user)` lists them for "Shared with you").
-The header's **Share** opens `d/<slug>/share/` (the dialog, in the stat modal:
+The header's **⋯ → Share** opens `d/<slug>/share/` (the dialog, in the stat modal:
 everyone on/off, find and add people, remove); `boards.set_sharing(dashboard,
 actor=, everyone=, add=, remove=)` is the service (a `notify()` bell with the link
 for each person added), `dashboard.sharing` is what REST reads, and the
@@ -217,6 +223,15 @@ so `evaluate`, `metric_trend`, `group_values` and the drill-down take both.
 
 **A cell's `title`** (optional, text up to 120 characters) is the heading that card shows on this
 dashboard; left out, the card is headed by its metric's or saved card's name (`cell_title`).
+
+**A cell's `about`** (optional, text up to 1000 characters) is what the card means, shown behind an
+ⓘ beside its ⋯ (an embedded card's corner), as text, on hover or focus (`about-info.js`). Left out,
+the ⓘ shows its saved card's `description`, else its metric's; a card with none of the three has no
+ⓘ, and a card its viewer can't read has none either (`boards.card_abouts`). It is a placement key
+like `title`: a placed saved card may set its own, `update_card` / `dashboard_update_card` change it
+(`null` removes it), the Edit card dialog's *About this card* field, and `dashboard_snapshot` returns
+it. **The dashboard's own help** is `Dashboard.about` (Settings → *Help*, REST/MCP `about`): an ⓘ
+beside the title, only when filled in; the `description` stays the visible subtitle.
 
 12-column grid (gridstack.js, vendored); `w` 1–12, `h` 1–12 rows of 70px;
 `x + w ≤ 12`. `id`, `w`, `h`, `x`, `y` may be omitted (the size from the type's
@@ -319,6 +334,20 @@ colour rules compare the widget's numeric `value` when its `get_data()` returns 
 replaces the app's status colour (success → operational, warning → degraded,
 danger → down).
 
+### A link to a page at a card's foot (`options.more`, any type)
+
+Any card, of any design (a note and a menu included), may carry one link to a page,
+drawn at its foot, right-aligned, after the card: `options.more = {"url": "/reports/weekly/",
+"label"?: "Next", "new_tab"?: true}`. The url is a page of this site (`/…`, not `//`) or an
+`http(s)://` address (`components.clean_more_link`: no `javascript:`, no `mailto:`); the label
+defaults to "More" (not stored when it is the default) and is at most 40 characters; a new tab
+or another site opens with `rel="noopener"`. A blank url removes it. `boards.render_cell` draws
+it (`dashboards/cells/more_link.html`, `.dash-more`), so a dashboard, an embed, a playlist and
+the builder's preview all show it, and a card type of your own gets it without doing anything.
+The builder edits it under **What it shows → Link to a page** (folded until used); agents see
+it in `list_dashboard_components` → `shared_options.more`. A stored link that no longer
+passes isn't drawn (`components.more_link`).
+
 ### Linked cards — a click on one narrows another
 
 Two cards on a dashboard (or an embed, or a playlist slide) connect through a
@@ -327,7 +356,15 @@ in it, instead of opening the rows window; a card with
 `options.listen: {"channel": "<name>", "map"?: {"their_column": "my_column"}}`
 redraws narrowed to whatever arrives, with a "Showing POST ✕" chip that clears it.
 
-A channel with only one end on the dashboard (published and never heard, or heard and never published) is saved, and named in `warnings` on `dashboard_add_card`, `dashboard_snapshot` and `GET dashboards/api/boards/<slug>/values/`: a typo in a channel name otherwise breaks the click with no sign.
+**Name a channel after the column the sender splits by** (`"method"` for a pie by
+method): the builder starts from that name (`components.channel_name`), and a listener
+over the same data then needs no `map`. Channels reach only the cards on the same page,
+so a name never needs the dashboard in it, and two senders may share one (the last click
+wins). `dashboard_snapshot` and `GET dashboards/api/boards/<slug>/values/` carry `links`
+(`boards.board_links`): per channel, its senders (`id`, `name`, `column`, `also`?) and
+listeners (`id`, `name`, `map`?), so an agent reads back who is wired to whom.
+
+A channel with only one end on the dashboard (published and never heard, or heard and never published) is saved, and named in `warnings` on `dashboard_add_card`, `dashboard_update_card`, `dashboard_snapshot` and `GET dashboards/api/boards/<slug>/values/`: a typo in a channel name otherwise breaks the click with no sign. The warnings name only cards the caller may read (`boards.board_warnings`): a card whose data they can't open still counts as an end, but its title and channel aren't said.
 
 ```json
 [{"id": "by", "type": "pie", "dataset": "smallstack_requests", "agg": "count", "options": {"dimension": "method", "publish": "verb"}},
@@ -349,7 +386,9 @@ A channel with only one end on the dashboard (published and never heard, or hear
   a heading that says it's narrowed).
 - **Chaining:** a card that listens and publishes sends its slice on ANDed with
   its own click (`rows_url` merges `ctx.narrow`): pie → ranked bars → table is
-  *POST*, then *POST · 204*.
+  *POST*, then *POST · 204*. A card listening at the end of a chain gets every
+  column in it (`method` and `status_code` there), so each must be one its data
+  can filter, or be matched to one.
 - **A calendar card sends days.** With `options.publish`, a click on a day (the
   month grid, the board's day heads, the upcoming list's days, keyboard too)
   sends that day as `[day, next day)` on the field `date` instead of opening the
@@ -360,10 +399,63 @@ A channel with only one end on the dashboard (published and never heard, or hear
   same way: `ComponentType(publishes=True)` and a `data-day="YYYY-MM-DD"` (plus
   `data-day-label`) on what's clickable.
 - **Checked on save** (`components.link_problems`): channel names are
-  `[a-z0-9_-]`, up to 40; only a drillable card or a `publishes` type (the calendar)
-  may publish; a data-free card never listens; a card can't listen to the channel it publishes to; `map` targets
-  must be columns of the card's own data. The builder's **What it shows** step
+  `[a-z0-9_-]`, up to 40; only a card whose clicks pick a slice (a group, bar,
+  bucket: `components.can_publish`, not a single stat, gauge or table, whose click
+  opens all its rows) or a `publishes` type (the calendar) may publish; a data-free
+  card never listens; a card can't listen to the channel it publishes to; `map` targets
+  must be names the card's own data can filter (`Dataset.filter_column_types`: the slice
+  lands as a filter, so a column that isn't one, like a log record's `line`, is refused).
+  Names are matched whole: `"verb\n"` is refused. The builder's **What it shows** step
   has a *Linked cards* block for both.
+- **A `publish` on a card that can't send is inert.** A single stat, gauge or table
+  stored with one before that rule (v0.35.1 and earlier) keeps it as stored while the
+  card is left alone, but no click sends on it, the page writes no `data-publish` for it,
+  and it is no end of a channel (`components.sent_channel`: `link_gaps`, the warnings and
+  the builder's suggestions skip it). A write that changes the card's design (the Edit
+  card dialog, `dashboard_update_card`, a layout write, a saved card's own edit) drops
+  the publish it carries over instead of refusing the edit
+  (`components.drop_carried_publish`); so does switching a sending pie to one of those
+  designs. A retitle or rename keeps it (the type's default options the builder fills in, like a
+  table's `rows`, don't count as a change: `components.without_defaults`): the builder (the Edit card dialog, a saved card's
+  page) has no field for it and marks its form `builder=1`, so not sending it isn't a
+  change. Over REST or MCP, `{"publish": null}` removes it: an option set to `null` is
+  removed and never stored as null, on a saved card, a dashboard card and in a layout write. Placing a saved card stored with one, and duplicating a
+  dashboard, leave it out of the copy (`components.drop_inert_publish`). A publish the write *adds*, or a channel it changes, is refused. App defaults
+  (`Defaults`) are a new write: one that ships such a publish syncs as `error` until the
+  app drops it.
+- **People pick cards, not names.** *Send clicks to other cards* is a switch; on, its
+  name starts from the column a click filters (the split, else the period column; a
+  calendar's `date`), made unique on the dashboard. *Narrowed by clicks on* (the Edit card
+  dialog, the builder, Add card) is a list of the cards that send, by name and column;
+  then the cards here that could send but don't yet (`components.idle_senders`: a
+  grouping or trend card of this dashboard's own, not a saved card's placement), and
+  picking one switches its sending on as the card is saved (the page PATCHes
+  `…/cells/<id>/` with `options.publish`); then *Other channel name…*, a typed name.
+  *Match a different column…* stays folded until a match is stored or needed: the
+  sender filters a column this card's data doesn't have, and then it opens on that
+  column, asking for this card's.
+- **While arranging, every link shows.** Each card carries a badge: `← method` for
+  the channel it listens to, `status →` for the one it sends on. A *Linked cards* panel
+  in the edit band lists each channel as senders → listeners (with any `map`). Hovering
+  or focusing a badge or a panel chip outlines every card on that channel.
+- **The builder suggests and checks names.** Its data carries `channels`
+  (`components.channel_directory` over the dashboards and saved cards the person can
+  read; each card named by `components.card_name`: its title, a saved card's name, or
+  "Pie chart (p1)" for an untitled one, as the arrange list and `warnings` name it): each
+  channel's senders, with the column each sends
+  (`components.sent_column`: a calendar's `date`, a grouping card's `dimension`, else
+  its period column) plus, for a card that listens and sends, `also`: the columns it
+  passes on from what it was sent (after its `map`), and its listeners (each row with its
+  cell `id` when it's on the dashboard being edited, and a listener's `map`), and
+  `idle_senders`. The fields suggest them, say who's at the other end or that no card is, offer the
+  sender's columns for *Match their column* (the choices for *…to this card's column*
+  are the filters of its data), and flag a match with only one half, or a sent column
+  (a chained one too) this card's data can't filter. The builder keeps a `publish` only
+  for a design that can send: switching to a single stat sets it aside, and switching
+  back brings it back. In
+  the Edit card dialog, the dashboard's own cards are the ones that count. While
+  arranging, the dashboard lists every channel with only one end on it
+  (`components.link_gaps`, the data behind `link_warnings`).
 - **Your own card type** publishes and listens for free if its clickable things
   are rows links built with `rows_url(ctx, narrow=…)`, and its numbers come
   from `ctx.metric` (already narrowed). `ctx.narrow` is the slice, if you need it.
@@ -487,7 +579,16 @@ posting the definition: `dashboards/preview-rows/` (the modal fragment, with `na
   options → live preview → save). The editor's **Add card → Saved card** places one.
 - **Agents:** `create_component` / `update_component`, `card_preview` (a dry run), and
   `dashboard_add_card {component: key}`. REST: `/smallstack/api/dashboards/components/`
-  and `POST dashboards/api/card-preview/`.
+  and `POST dashboards/api/card-preview/`. `update_component` and REST `PATCH` merge
+  `options` key by key, as `dashboard_update_card` does on a dashboard's card: a key left
+  out stays, `{"limit": null}` removes one, `options: null` clears them all
+  (`ComponentForm.merged_json_fields`). `PUT` sends the whole card, options included.
+  Options sent as a JSON string (`"{\"limit\": 8}"`, as a form-encoded body or a client
+  that stringifies sends them) are read as that object, on a saved card and on
+  `dashboard_update_card`; anything that isn't a JSON object after that one reading (`""`,
+  `[]`, a number, an object encoded twice) is refused and nothing is written. Only
+  `options: null` clears them. A layout write refuses such a card too
+  (`layout[n].options: expected an object`).
 
 `dashboards/card-preview/<pk>/` draws one saved card through `render_cell`, with the same access
 checks as a dashboard. The components page opens on the gallery (`ComponentCardsDisplay`, its
@@ -495,7 +596,7 @@ checks as a dashboard. The components page opens on the gallery (`ComponentCards
 hover (`component-list.js`). Both page like every other list here (15 a page, "Rows per page"),
 search by name/key/description/source, and narrow by tag and by three filters of the view's own
 (`ComponentCRUDView.filter_fields` + `apply_filter`, on the page and the REST list alike):
-`?dashboard=<slug>` (the cards a dashboard's layout names — its **Cards** button opens this),
+`?dashboard=<slug>` (the cards a dashboard's layout names — its header's **⋯ → Saved cards** opens this),
 `?dataset=<key>` (cards over it, their own filter or their metric's) and `?type=<design>`.
 Previews are `inert`.
 
@@ -549,7 +650,16 @@ hand like slides, or rotated on a timer for a wall screen.
 **Link options** (the player page `…/p/<slug>/`):
 - `?slide=N` — start position, 1-based and clamped.
 - `?play=1|0` — overrides `auto_start`.
-- `?seconds=N` — this viewing only, clamped to 5–3600.
+- `?seconds=N` — this viewing only, clamped to 5–3600. The bar's pace picker
+  (`[data-pl-seconds]`) sets the same override from the player. Its first choice
+  is the playlist's own times, labelled as they are (`playlists.pace_saved`:
+  "30s", or "8s–30s" when slides differ) and drawn quiet; the rest
+  (`pace_choices`: 10s … 10 min, without the saved time, plus a link's own value)
+  mark the picker `.is-changed` (accent). It restarts the current step's timer,
+  writes `?seconds=` into the address (the player page) and keeps the choice in
+  `sessionStorage` per playlist, so a reload in the same tab keeps it; a link's
+  own `?seconds=` wins over the stored one. Nothing is sent to the server: the
+  playlist's `seconds` and its items' never change.
 - `?loop=1|0` — overrides `loop`.
 - `?kiosk=1` — no topbar, sidebar or header, for a wall screen.
 
@@ -830,6 +940,10 @@ creates the same row as `create_metric` ([`sc-cli.md`](sc-cli.md)). `--user` is 
 is owned, and its form checks the owner can read the dataset.
 
 **Writing over REST: what replaces, what's final.**
+- **Empty rows close up on the page, not in storage.** Removing a card leaves the others where they
+  were stored; gridstack (`float: false`) packs cards up into empty rows, and so do the page's first
+  paint and `{% dashboard %}` embeds (`boards.packed_rows`, the same packing), so nothing jumps when
+  gridstack starts. The stored `y` stays as written until a layout save writes the packed one.
 - **A `layout` write replaces the whole list.** `PATCH …/boards/<id>/ {"layout": [...]}` keeps only
   the cells sent, so send every cell (read the board first, change it, send it all back). To change
   one card, use `dashboard_update_card` / `PATCH dashboards/api/boards/<slug>/cells/<id>/` (or
@@ -932,6 +1046,7 @@ surface importing another, or a private name imported from another app fails the
 | `…/mine/` | **My dashboards**: the personal ones you own plus the shared ones you made (`Dashboard.objects.mine(user)`, which reads `created_by`; `owner` is blank once a row is shared). Newest change first, each with its "needs attention" line. In the sidebar beside Dashboards |
 | `…/d/<slug>/` | a dashboard — controls in the page header, the period bar above the cards, each card's ⋯ menu, **Edit layout** (drag/resize, Add card, Remove, Save) |
 | `…/d/<slug>/cards/<id>/edit/` | **Edit card**: the component builder for one card, as a fragment for the dashboard's dialog (`DashboardCardEditView`) |
+| `…/d/<slug>/cards/<id>/export/` (`?period=`) | **Download data**: one card's values as CSV (`DashboardCardExportView` → `boards.board_values` → `exports.card_table`), the same values `dashboard_snapshot` gives; a table's goes to its rows CSV. **Download rows** is `…/cards/<id>/rows/?format=csv` |
 | `…/d/<slug>/cards/<id>/copy/` (POST, `metric=1`) | **Make a unique copy** / **Give it its own metric**: one card becomes the dashboard's own (`DashboardCardCopyView` → `boards.make_card_unique`) |
 | `…/d/<slug>/cards/` (`?order=`), `…/cards/<id>/value/` | the settings page's cards table and one row's lazy value (`boards.board_cards`, `boards.cell_value`). It swaps only itself, so a form with unsaved edits is safe; sorting never moves a card |
 | `…/m/<key>/` | a metric — value, filter reading + JSON, the rows, where it's used |
@@ -961,19 +1076,41 @@ anywhere without the rest:
 - **The cards** are the grid in `#dash-page`. `{% dashboard %}` draws the same cards
   from its own template (`includes/embed.html`, plain CSS grid): no controls, no
   menus, nothing to edit. Changing the page never changes an embed.
-- **The controls** are `includes/dashboard_controls.html` (Updated / Refresh,
-  Duplicate, and for editors Share, Archive, Cards, Settings and Edit layout),
-  included in the **page header**.
+- **The controls** are `includes/dashboard_controls.html`, included in the **page
+  header**, in one row: how fresh the cards are (Refresh is the ↻ icon beside the
+  time, `#dash-refresh`), then **Edit layout** (`#dash-edit`, the one primary
+  button) and a **⋯ menu** (`<details data-dash-more>`, `.dash-header-menu`) with
+  what comes up less often: Settings, Saved cards, Share…, Duplicate…, then Reset
+  to default… and Archive…/Restore. It is a disclosure, so it opens without
+  JavaScript; `dashboard.js` (`headerMenu`) closes it on Escape, a click outside
+  or a chosen entry. A viewer, who can only copy, gets a **Duplicate** button
+  instead of a menu of one. `admin_home.html` passes `system_links=True` to add
+  All dashboards and Docs to the menu.
   `dashboard.js` finds each by id, so a page of your own can include them wherever
   its header is. Only the period bar stays above the cards, because it changes what
   they show. All of them carry `.dash-view-only` and step aside while arranging
   (`body.dash-editing-page`).
+- **The wall screen** is `body.dash-wall`: no site menus, header, period bar, card
+  menus or cookie notice; a strip (`.dash-wall-bar`: name, period, *Updated*, a
+  clock, Exit) on top; the grid's row height stretched to the screen
+  (`dashboard.js` `wallScreen`: `grid.cellHeight` = room ÷ rows, at least 40px, one
+  column left as it is). `?kiosk=1` renders it (`wall` in the context, the sidebar
+  disabled, `dash-wall--kiosk`; Exit is a link without `kiosk`), the playlist
+  player's word for the same thing. Full screen (`#dash-wall`, the ⛶ beside
+  Refresh, or **F**) adds the class and asks for the browser's full screen;
+  `fullscreenchange` out of it removes it. While on: the cards refresh every 60s
+  unless the dashboard has its own `refresh_seconds` (then `hx-trigger` already
+  does), the pointer hides after 3s still (`is-idle`), and a Screen Wake Lock is
+  held (re-taken when the tab is visible again).
 - **Each card's menu** is the ⋯ button in the cell (`.dash-cell-more`,
   `data-cell-menu`) and one `#dash-card-menu` for the page, positioned at the card
   that opened it (a cell clips what's inside it). The view gives each cell
   `label`, `edit_url` and `metric_url`; the button carries the URLs and the menu
   shows the entries that have one. Edit, Move or resize and Remove are only
-  rendered for someone who can edit the dashboard.
+  rendered for someone who can edit the dashboard. The downloads
+  (`views.card_downloads`: `export_url`, `rows_export_url`) are for anyone who
+  can read the card; a note has neither, a table only the first (its rows), a
+  rate no rows.
 
 **Edit card** (`DashboardCardEditView`, `d/<slug>/cards/<id>/edit/`) is the
 component builder in a `<dialog>`. The builder's form is one partial,

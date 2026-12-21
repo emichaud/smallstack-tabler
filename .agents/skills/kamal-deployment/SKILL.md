@@ -210,6 +210,28 @@ Requirements for SSL:
 
 Without a domain (IP-only access), set `ssl: false`.
 
+## Compression
+
+kamal-proxy doesn't compress responses, so the app does it:
+
+- **Static files:** WhiteNoise serves the gzipped copies that `collectstatic` writes (`CompressedManifestStaticFilesStorage`).
+- **HTML and JSON:** `apps.smallstack.middleware.CompressionMiddleware` (Django's `GZipMiddleware`, minus file downloads and already-compressed formats) sits in `MIDDLEWARE` below WhiteNoise and gzips any response a client accepts gzip for. A 100 KB dashboard page goes out at about 15 KB. A `FileResponse` (a backup download) keeps its `Content-Length`, so the browser shows progress, and PNG/JPEG/WebP, video, audio, WOFF and archives go out as they are.
+
+That's safe from BREACH (a secret in a compressed page leaking through its size): Django masks the CSRF token per response, gzip output is padded with random bytes (Django 4.2+), and `SameSite=Lax` session cookies stop another site from sending the signed-in requests the attack needs.
+
+If you put a CDN or proxy in front that compresses (Cloudflare, nginx, Caddy), you can keep the middleware: the proxy sees `Content-Encoding` already set and passes the response through. To compress only at the proxy, remove the line from `MIDDLEWARE`.
+
+Check it: `curl -s -o /dev/null -D - -H 'Accept-Encoding: gzip' https://your-domain/ | grep -i content-encoding` should print `content-encoding: gzip`.
+
+## Response Headers
+
+Besides the CSP (`CONTENT_SECURITY_POLICY`) and the HSTS, `X-Frame-Options` and `nosniff` headers in `config/settings/production.py`:
+
+- **Permissions-Policy:** every response carries `SMALLSTACK_PERMISSIONS_POLICY` (`apps.smallstack.middleware.PermissionsPolicyMiddleware`). The default turns off the camera, microphone, geolocation, payment, USB and motion sensors, which SmallStack never uses; fullscreen and the clipboard stay allowed. Allow a feature your own pages use (e.g. `SMALLSTACK_PERMISSIONS_POLICY=...geolocation=(self)...` in `.env`), or set it blank to send none.
+- **No `Server` header:** the shipped `gunicorn.conf` drops gunicorn's `Server: gunicorn` line (gunicorn has no setting for it, so the config patches the headers it writes; `GUNICORN_SERVER_HEADER=1` keeps it). If you run gunicorn with a config of your own, copy that block. A proxy or CDN in front may add its own `Server` header; remove it there.
+
+Check them: `curl -s -o /dev/null -D - https://your-domain/ | grep -iE '^(server|permissions-policy):'` should print only the `permissions-policy` line.
+
 ## Data Persistence
 
 SmallStack uses SQLite by default, stored in a mounted volume:
@@ -305,6 +327,46 @@ Before running `kamal deploy`, verify:
 # Fix permissions (one-time, after upgrading from root containers)
 ssh root@<VPS_IP> "chown -R 1000:1000 /root/myapp_data/db /root/myapp_data/media"
 ```
+
+### Workers: when to run more than one
+
+`gunicorn.conf` runs **one worker process with 4 threads** unless `WEB_CONCURRENCY`
+says otherwise. Set it in `config/deploy.yml` under `env.clear`
+(`WEB_CONCURRENCY: "2"`) and redeploy; no file to edit. (`GUNICORN_CMD_ARGS`
+overrides anything else in the file, e.g. `"--threads 8"`.)
+
+**Why one is the default.** Each worker is a whole copy of the app in memory:
+about 75 MB at start, more once it has served dashboards and exports. Its
+threads share that copy. And a deploy runs the old and the new container side by
+side, so whatever the workers use is briefly doubled. On a 1 GB VPS with a
+background worker beside it, one web worker is the safe number.
+
+**What a second worker buys.** Threads handle requests that mostly *wait* (on
+the database, a file, another service): 4 threads serve 4 of those at once. But
+one Python process runs Python on one core at a time, so requests that
+*compute* (a dashboard drawing many cards, a CSV export, rendering a long
+markdown page) queue behind each other inside a worker. A second worker is a
+second core's worth of Python.
+
+**Raise it when all of these hold:**
+- the server has at least 2 CPU cores (workers beyond the core count don't help);
+- under load, pages slow down while the container sits near 100% CPU (one core
+  busy), e.g. several people opening busy dashboards at once
+  (`ssh root@<VPS_IP> docker stats --no-stream`);
+- memory has room: (workers × what one uses in `docker stats`) × 2 for the
+  deploy overlap, plus the background worker and the OS, fits in RAM.
+
+Rough guide: 1 GB / 1 core: 1 · 2 GB / 2 cores: 2 · 4 GB / 4 cores: 3–4.
+**Lower it** (or don't raise it) if containers restart, the kernel kills
+processes for memory, or the VPS swaps.
+
+**What more workers don't change.** SQLite takes one write at a time whatever
+the worker count (WAL lets reads go on meanwhile), so they don't speed up
+writes and can make writers wait longer. Per-process memory isn't shared: each
+worker warms its own caches (a dataset's shape, the API rate limits' copy),
+while counts that must be shared, like the rate limits', are kept in the
+database. On Postgres, each worker × thread can hold a connection; mind
+`max_connections` (see `postgres/production.md`).
 
 ### Key deploy.yml Settings for Small VPS
 

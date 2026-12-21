@@ -93,6 +93,18 @@ PASSWORD_RESET_TIMEOUT = config("PASSWORD_RESET_TIMEOUT", default=86400, cast=in
 # SmallStack Help Documentation
 # Set to False to hide SmallStack reference docs from /smallstack/help/
 SMALLSTACK_DOCS_ENABLED = config("SMALLSTACK_DOCS_ENABLED", default=True, cast=bool)
+# /sitemap.xml of the public pages (home, status, legal, help, public blog
+# posts) and a Sitemap: line in /robots.txt. False: no sitemap, no line.
+SMALLSTACK_SITEMAP_ENABLED = config("SMALLSTACK_SITEMAP_ENABLED", default=True, cast=bool)
+# List the home page (website:home) in the sitemap. False when "/" redirects or
+# needs sign-in, so the sitemap lists only pages an anonymous visitor can read.
+SMALLSTACK_SITEMAP_HOME = config("SMALLSTACK_SITEMAP_HOME", default=True, cast=bool)
+# Where a bundled doc's link to a repo file that isn't a help page (e.g.
+# docs/skills/*.md) points: this URL + the file's path in the repo. Blank
+# renders such links as plain text. Forks can point it at their own repo.
+SMALLSTACK_DOCS_SOURCE_URL = config(
+    "SMALLSTACK_DOCS_SOURCE_URL", default="https://github.com/emichaud/django-smallstack/blob/main/"
+)
 # The one-line summary at the top of /llms.txt (https://llmstxt.org) — the
 # agent-readable index of this site's documentation. Blank uses a generic
 # SmallStack description; set it to say what THIS site is.
@@ -139,8 +151,9 @@ SMALLSTACK_SIDEBAR_DEFAULT = config("SMALLSTACK_SIDEBAR_DEFAULT", default="open"
 # ---------------------------------------------------------------------------
 # Topbar Navigation
 # ---------------------------------------------------------------------------
-# Always show the unified topbar nav (from registry), even when sidebar is open.
-# When False (default), topbar nav only appears when sidebar is closed/disabled.
+# Always show the unified topbar nav (from registry), even when sidebar is open
+# (the default, True). When False, the topbar nav only appears when the sidebar
+# is closed/disabled.
 SMALLSTACK_TOPBAR_NAV_ALWAYS = config("SMALLSTACK_TOPBAR_NAV_ALWAYS", default=True, cast=bool)
 
 # Legacy topbar nav (DEPRECATED — use the nav registry instead)
@@ -366,16 +379,23 @@ SMALLSTACK_EXPLORER_MODEL_PERMISSIONS = config(
 # no API published — the routes 404, the "API Health" nav + status monitor hide.
 # Default on.
 SMALLSTACK_API_ENABLED = config("SMALLSTACK_API_ENABLED", default=True, cast=bool)
+
+# API rate limits: requests a minute per API token, counted separately for reads
+# (GET, read-only MCP tools) and writes. A staff account's tokens get
+# staff_multiplier times both. 0 means no limit. These are the defaults: staff
+# change them at /smallstack/api/limits/ (stored in the database, back to these
+# with Reset), and a token can carry its own limit. Browser sessions aren't
+# limited. docs/skills/api.md → Rate limits.
+SMALLSTACK_API_RATE_LIMITS = {
+    "enabled": True,
+    "read_per_minute": 120,
+    "write_per_minute": 30,
+    "staff_multiplier": 2,
+}
 # A write to the REST API (POST/PUT/PATCH/DELETE) authenticated by the browser
-# *session* must carry the CSRF token (X-CSRFToken), as a form post does: a
-# session is ambient, so without it another page could make a signed-in browser
-# write. Token callers (Bearer/Basic) are never affected. DEPRECATION PATH: set
-# False for one release while a project adds the header to its own scripts;
-# each write that would be refused is then logged (logger
-# "apps.smallstack.api", WARNING) with its path, and `manage.py check` warns
-# (smallstack.W002). The switch is removed in 0.34.0, after which the check
-# always applies.
-SMALLSTACK_API_SESSION_CSRF = config("SMALLSTACK_API_SESSION_CSRF", default=True, cast=bool)
+# *session* always needs the CSRF token (X-CSRFToken), as a form post does. The
+# SMALLSTACK_API_SESSION_CSRF escape hatch was removed in 0.36.0; setting it now
+# only draws a `manage.py check` warning (smallstack.W002).
 
 # Master switch for the datasets surface: the /smallstack/datasets/ REST routes
 # and the dataset MCP tools (list_datasets + query_dataset_<key>). Per-dataset

@@ -20,6 +20,7 @@ from django import forms
 from django.core.exceptions import PermissionDenied, ValidationError
 from django.http import Http404, HttpRequest, QueryDict
 
+from apps.smallstack import row_versions
 from apps.smallstack.api import (
     apply_filters,
     apply_ordering,
@@ -223,6 +224,7 @@ def _build_form_input_schema(view_cls, *, include_pk: bool = False) -> dict[str,
     if include_pk:
         # `id` is the wire name (serialize() emits it); `pk` is a permanent alias.
         props.update(_OBJECT_ID_SCHEMA)
+        props.update(_IF_VERSION_SCHEMA)
 
     if form_class is not None:
         try:
@@ -270,6 +272,80 @@ def _build_form_input_schema(view_cls, *, include_pk: bool = False) -> dict[str,
             props.setdefault(lookup, {"type": "string", "description": f"The row's {lookup}, instead of id."})
             out["anyOf"].append({"required": [lookup]})
     return out
+
+
+# ---------------------------------------------------------------------------
+# Output schemas (outputSchema in tools/list)
+# ---------------------------------------------------------------------------
+#
+# Clients validate a result's structuredContent against the tool's outputSchema
+# and reject the whole result on a mismatch, so these promise only what every
+# success satisfies. The envelopes (list's count/total/limit/results, delete's
+# deleted/id) are fixed by the handlers below and typed exactly. A row is NOT:
+# a view's api_row_for hook may reshape it, api_expand_fields turns an FK id
+# into an object, and serialize() emits Decimal/UUID/duration as strings. So a
+# row names its fields (with the model's label, which is what helps a model
+# pick one) and leaves their types open; anything extra is allowed.
+
+
+def _field_label(model: Any, name: str) -> str:
+    try:
+        field = model._meta.get_field(name)
+    except Exception:
+        return ""
+    label = str(getattr(field, "verbose_name", "") or "")
+    help_text = str(getattr(field, "help_text", "") or "")
+    return f"{label}: {help_text}" if label and help_text else label
+
+
+def _row_schema(view_cls: Any, *, detail: bool) -> dict[str, Any]:
+    """The schema for one serialized row of ``view_cls``."""
+    props: dict[str, Any] = {"id": {"description": "Row id; pass it as `id` to the other tools."}}
+    try:
+        fields = (view_cls._get_detail_fields() or view_cls.fields) if detail else view_cls._get_list_fields()
+        names = list(fields or []) + list(getattr(view_cls, "api_extra_fields", []) or [])
+    except Exception:
+        logger.exception("Could not read the fields of %s for its output schema", view_cls)
+        names = []
+    for name in names:
+        if name in props:
+            continue
+        label = _field_label(view_cls.model, name)
+        props[name] = {"description": label} if label else {}
+    if detail:
+        props.setdefault(
+            row_versions.RESULT_KEY,
+            {
+                "type": "string",
+                "description": "The row's version: pass it as if_version to update or delete only this version.",
+            },
+        )
+    return {"type": "object", "properties": props, "additionalProperties": True}
+
+
+def _list_output_schema(view_cls: Any) -> dict[str, Any]:
+    return {
+        "type": "object",
+        "properties": {
+            "count": {"type": "integer", "description": "Rows in this page."},
+            "total": {"type": "integer", "description": "Rows matching the filters, across all pages."},
+            "limit": {"type": "integer", "description": "The page size applied."},
+            "results": {"type": "array", "items": _row_schema(view_cls, detail=False)},
+        },
+        "required": ["count", "total", "limit", "results"],
+    }
+
+
+_DELETE_OUTPUT_SCHEMA: dict[str, Any] = {
+    "type": "object",
+    "properties": {
+        "deleted": {"type": "boolean", "const": True},
+        "id": {"description": "The deleted row's id."},
+        "pk": {"description": "Same as id."},
+        "also_removed": {"description": "What else went with it, when the view reports cascaded changes."},
+    },
+    "required": ["deleted", "id"],
+}
 
 
 # ---------------------------------------------------------------------------
@@ -348,7 +424,7 @@ def _build_list_tool(view_cls, *, base: str):
     desc = _action_description(view_cls, Action.LIST)
     schema = _build_list_input_schema(view_cls)
     requires = "staff" if _has_staff_mixin(view_cls) else None
-    return tool(name, desc, schema, requires_access=requires)(handler)
+    return tool(name, desc, schema, requires_access=requires, output_schema=_list_output_schema(view_cls))(handler)
 
 
 # --- the single-object identifier -------------------------------------------
@@ -376,7 +452,8 @@ def _build_list_tool(view_cls, *, base: str):
 #
 # Codes are a closed vocabulary — add to it deliberately, since agents branch on
 # these strings: invalid_argument · not_found · not_permitted · validation_error
-# · unsupported.
+# · conflict · unsupported · rate_limited (the dispatcher's, for a token over its
+# API rate limit: apps/smallstack/rate_limits.py).
 def _tool_error(code: str, message: str, **extra: Any) -> dict[str, Any]:
     return {"error": {"code": code, "message": message, **extra}}
 
@@ -393,7 +470,29 @@ _OBJECT_ID_SCHEMA = {
 }
 
 
-def _object_id_schema(view_cls=None) -> dict[str, Any]:
+_IF_VERSION_SCHEMA = {
+    row_versions.ARGUMENT: {
+        "type": "string",
+        "description": (
+            "Optional: the row_version you read. The change is made only if the row hasn't "
+            "changed since; otherwise nothing is saved and you get a 'conflict' to re-read it."
+        ),
+    },
+}
+
+
+def _versioned(obj: Any, out: dict[str, Any]) -> dict[str, Any]:
+    """``out`` with the row's stored version, for the caller's next ``if_version``."""
+    version = row_versions.version_of(obj)
+    return {**out, row_versions.RESULT_KEY: version} if version else out
+
+
+def _version_conflict(exc: row_versions.VersionMismatch) -> dict[str, Any]:
+    # The message names the current version; the refusal keeps the one shape.
+    return _tool_error("conflict", str(exc))
+
+
+def _object_id_schema(view_cls=None, *, versioned: bool = False) -> dict[str, Any]:
     """Input schema for a tool that addresses exactly one row.
 
     Both keys are declared and exactly one is required, expressed as ``anyOf``
@@ -402,6 +501,8 @@ def _object_id_schema(view_cls=None) -> dict[str, Any]:
     also takes its natural key, the name the other tools use for the row.
     """
     props = dict(_OBJECT_ID_SCHEMA)
+    if versioned:
+        props.update(_IF_VERSION_SCHEMA)
     any_of = [{"required": ["id"]}, {"required": ["pk"]}]
     lookup = getattr(view_cls, "mcp_lookup_field", None)
     if lookup:
@@ -477,12 +578,13 @@ def _build_get_tool(view_cls, *, singular: str):
         fields = view_cls._get_detail_fields() or view_cls.fields
         extra = getattr(view_cls, "api_extra_fields", [])
         expand = set(getattr(view_cls, "api_expand_fields", []) or [])
-        return _shown(view_cls, request, serialize(obj, fields, extra, expand))
+        return _versioned(obj, _shown(view_cls, request, serialize(obj, fields, extra, expand)))
 
     schema = _object_id_schema(view_cls)
     desc = _action_description(view_cls, Action.DETAIL)
     requires = "staff" if _has_staff_mixin(view_cls) else None
-    return tool(name, desc, schema, requires_access=requires)(handler)
+    out = _row_schema(view_cls, detail=True)
+    return tool(name, desc, schema, requires_access=requires, output_schema=out)(handler)
 
 
 def _build_create_tool(view_cls, *, singular: str):
@@ -517,12 +619,13 @@ def _build_create_tool(view_cls, *, singular: str):
         fields = view_cls._get_detail_fields() or view_cls.fields
         extra = getattr(view_cls, "api_extra_fields", [])
         expand = set(getattr(view_cls, "api_expand_fields", []) or [])
-        return _shown(view_cls, request, serialize(obj, fields, extra, expand))
+        return _versioned(obj, _shown(view_cls, request, serialize(obj, fields, extra, expand)))
 
     schema = _build_form_input_schema(view_cls)
     desc = _action_description(view_cls, Action.CREATE)
     requires = "staff" if _has_staff_mixin(view_cls) else None
-    return tool(name, desc, schema, write=True, requires_access=requires)(handler)
+    out = _row_schema(view_cls, detail=True)
+    return tool(name, desc, schema, write=True, requires_access=requires, output_schema=out)(handler)
 
 
 def _build_update_tool(view_cls, *, singular: str):
@@ -541,40 +644,57 @@ def _build_update_tool(view_cls, *, singular: str):
         if not view_cls.can_update(obj, request):
             return _tool_error("not_permitted", "update not permitted")
 
-        form_class = view_cls.form_class or view_cls._make_form_class()
+        expected = args.get(row_versions.ARGUMENT) or None
+        if expected is None:
+            return _update(view_cls, obj, args, request, ctx)
+        from django.db import transaction
 
-        # Mirror api.py's PATCH merge: existing fields (native values) overlaid
-        # with incoming args — a populated JSONField round-trips unchanged.
-        merged = merge_form_payload(
-            form_class,
-            {k: v for k, v in args.items() if k not in ("pk", "id")},
-            instance=obj,
-            instance_fields=view_cls.fields or view_cls._get_detail_fields(),
-        )
-
-        form = build_form(form_class, merged, instance=obj, user=ctx.user)
-        if not form.is_valid():
-            if getattr(form, "conflict", False):  # changed since the caller read it (REST: 409)
-                message = "the row changed since you read it; nothing was saved"
-                return _tool_error("conflict", message, fields=form.errors)
-            return _tool_error("validation_error", "the submitted fields are not valid", fields=form.errors)
-        from apps.smallstack.exceptions import Conflict
-
-        try:
-            obj = form.save()
-        except Conflict as exc:  # changed between the form's check and the write (X1-1)
-            return _tool_error("conflict", str(exc), fields={exc.field: [str(exc)]})
-        view_cls.on_form_valid(request, form, obj, is_create=False)
-        log_write(ctx.user, obj, CHANGE, "MCP")
-        fields = view_cls._get_detail_fields() or view_cls.fields
-        extra = getattr(view_cls, "api_extra_fields", [])
-        expand = set(getattr(view_cls, "api_expand_fields", []) or [])
-        return _shown(view_cls, request, serialize(obj, fields, extra, expand))
+        with transaction.atomic():
+            try:
+                row_versions.check(obj, str(expected))
+            except row_versions.VersionMismatch as exc:
+                return _version_conflict(exc)
+            return _update(view_cls, obj, args, request, ctx)
 
     schema = _build_form_input_schema(view_cls, include_pk=True)
     desc = _action_description(view_cls, Action.UPDATE)
     requires = "staff" if _has_staff_mixin(view_cls) else None
-    return tool(name, desc, schema, write=True, requires_access=requires)(handler)
+    out = _row_schema(view_cls, detail=True)
+    return tool(name, desc, schema, write=True, requires_access=requires, output_schema=out)(handler)
+
+
+def _update(view_cls, obj: Any, args: dict[str, Any], request, ctx) -> dict[str, Any]:
+    """The update itself: the form, its save and the audit (inside the row
+    version check's transaction when the caller sent ``if_version``)."""
+    form_class = view_cls.form_class or view_cls._make_form_class()
+
+    # Mirror api.py's PATCH merge: existing fields (native values) overlaid
+    # with incoming args — a populated JSONField round-trips unchanged.
+    merged = merge_form_payload(
+        form_class,
+        {k: v for k, v in args.items() if k not in ("pk", "id", row_versions.ARGUMENT)},
+        instance=obj,
+        instance_fields=view_cls.fields or view_cls._get_detail_fields(),
+    )
+
+    form = build_form(form_class, merged, instance=obj, user=ctx.user)
+    if not form.is_valid():
+        if getattr(form, "conflict", False):  # changed since the caller read it (REST: 409)
+            message = "the row changed since you read it; nothing was saved"
+            return _tool_error("conflict", message, fields=form.errors)
+        return _tool_error("validation_error", "the submitted fields are not valid", fields=form.errors)
+    from apps.smallstack.exceptions import Conflict
+
+    try:
+        obj = form.save()
+    except Conflict as exc:  # changed between the form's check and the write (X1-1)
+        return _tool_error("conflict", str(exc), fields={exc.field: [str(exc)]})
+    view_cls.on_form_valid(request, form, obj, is_create=False)
+    log_write(ctx.user, obj, CHANGE, "MCP")
+    fields = view_cls._get_detail_fields() or view_cls.fields
+    extra = getattr(view_cls, "api_extra_fields", [])
+    expand = set(getattr(view_cls, "api_expand_fields", []) or [])
+    return _versioned(obj, _shown(view_cls, request, serialize(obj, fields, extra, expand)))
 
 
 def _build_delete_tool(view_cls, *, singular: str):
@@ -596,10 +716,14 @@ def _build_delete_tool(view_cls, *, singular: str):
         except PermissionDenied as exc:
             return _tool_error("not_permitted", str(exc))
         pk = obj.pk
-        log_write(ctx.user, obj, DELETION, "MCP")  # before delete — obj.pk needed
         from django.db import transaction
 
         with transaction.atomic():
+            try:  # if_version: delete only the version the caller read
+                row_versions.check(obj, args.get(row_versions.ARGUMENT) or None)
+            except row_versions.VersionMismatch as exc:
+                return _version_conflict(exc)
+            log_write(ctx.user, obj, DELETION, "MCP")  # before delete — obj.pk needed
             view_cls.on_delete(request, obj)
             obj.delete()
         # Both spellings on the way out, so a caller that sent `pk` still finds it.
@@ -611,10 +735,12 @@ def _build_delete_tool(view_cls, *, singular: str):
             out["also_removed"] = effects
         return out
 
-    schema = _object_id_schema(view_cls)
+    schema = _object_id_schema(view_cls, versioned=True)
     desc = _action_description(view_cls, Action.DELETE)
     requires = "staff" if _has_staff_mixin(view_cls) else None
-    return tool(name, desc, schema, write=True, requires_access=requires)(handler)
+    return tool(name, desc, schema, write=True, requires_access=requires, output_schema=_DELETE_OUTPUT_SCHEMA)(
+        handler
+    )
 
 
 # ---------------------------------------------------------------------------

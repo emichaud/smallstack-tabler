@@ -54,7 +54,7 @@ from django.core.exceptions import PermissionDenied, ValidationError
 from django.db.models import Q, QuerySet
 from django.http import Http404, HttpRequest, HttpResponse, JsonResponse
 from django.shortcuts import get_object_or_404, redirect, render
-from django.template.defaultfilters import pluralize
+from django.template.defaultfilters import pluralize, slugify
 from django.urls import reverse
 from django.utils import timezone
 from django.views import View
@@ -72,7 +72,12 @@ from .boards import (
     METRIC_COPIED,
     board_attention,
     board_cards,
+    board_links,
+    board_values,
+    card_abouts,
     card_version,
+    cell_ends,
+    cell_period,
     cell_unreadable,
     cell_value,
     definition_unreadable,
@@ -80,8 +85,10 @@ from .boards import (
     keep_hidden_cells,
     layout_version,
     make_card_unique,
+    packed_rows,
     placement_counts,
     readable_definition,
+    readable_ids,
     readable_layout,
     render_cell,
     same_design,
@@ -94,11 +101,17 @@ from .boards import (
 from .comparison import compare_with_previous
 from .components import (
     SOURCE_KEYS,
+    card_name,
     cell_source,
+    channel_directory,
     component_types,
     describe_types,
+    drill_params,
+    drop_inert_publish,
     get_component_type,
+    idle_senders,
     is_inline,
+    link_gaps,
     widget_choices,
     widget_refused,
 )
@@ -115,6 +128,7 @@ from .displays import (
     archived_links,
 )
 from .entries import delete_entry, parse_entry, record_entry
+from .exports import card_table
 from .forms import (
     AddGoalForm,
     ComponentForm,
@@ -142,6 +156,7 @@ from .models import (
     ADMIN_HOME_KEY,
     SNAPSHOT_CADENCES,
     SOURCE_DATASET,
+    SOURCE_RATE,
     Component,
     Dashboard,
     GoalList,
@@ -666,6 +681,11 @@ class DashboardPageView(LoginRequiredMixin, TemplateView):
         saved_cards = {c.key: c for c in Component.objects.filter(key__in=placed)} if can_edit and placed else {}
         shown_on = placement_counts(set(saved_cards))
         metrics = {m.key: m for m in Metric.objects.filter(key__in=dashboard.metric_keys())} if can_edit else {}
+        abouts = card_abouts(dashboard.layout, user)  # each card's ⓘ
+        # A rate has no rows of its own to download (its parts do).
+        rates = set(
+            Metric.objects.filter(key__in=dashboard.metric_keys(), source=SOURCE_RATE).values_list("key", flat=True)
+        )
         cells = []
         for cell in dashboard.layout:
             if dashboard.system_key and widget_refused(cell, user):
@@ -704,6 +724,7 @@ class DashboardPageView(LoginRequiredMixin, TemplateView):
                     "metric_name": metric.name if metric is not None else "",
                     "metric_copyable": own_metric,
                     "linked": linked,
+                    "ends": cell_ends(cell, user),  # data-publish / data-listen (cell_links.html)
                     "saved_name": card.name if card is not None else "",
                     "saved_count": shown_on.get(card.key, 0) if card is not None else 0,
                     # "Make a unique copy" for a card other dashboards show too; "Give it
@@ -711,8 +732,21 @@ class DashboardPageView(LoginRequiredMixin, TemplateView):
                     "copy_url": reverse("dashboards_card_copy", kwargs=where)
                     if can_edit and cell.get("id") and (linked or (not saved and own_metric))
                     else "",
+                    # Download data / Download rows, for anyone who can read the card.
+                    **card_downloads(dashboard.slug, cell, ct, user, period, rates),
+                    "about_text": abouts.get(str(cell.get("id")), ""),
                 }
             )
+        # In reading order, top row first and left to right: gridstack places each
+        # card by its own x/y on a wide grid, but stacks them in page order in one
+        # column (a phone), and so does the CSS grid painted before it starts. Keyboard
+        # and screen-reader order then follow what's on screen too.
+        # Rows packed as gridstack packs them (float: false): a stored gap (a card
+        # removed) isn't painted and then closed when gridstack starts (T1-1).
+        rows = packed_rows(cells)
+        for c in cells:
+            c["y"] = rows.get(str(c.get("id")), c.get("y", 0))
+        cells.sort(key=lambda c: (c.get("y", 0), c.get("x", 0)))
         context.update(
             {
                 "dashboard": dashboard,
@@ -720,12 +754,19 @@ class DashboardPageView(LoginRequiredMixin, TemplateView):
                 "period": period or "all",
                 "period_choices": period_choices(period),
                 **period_nav(period),
+                "period_label": period_heading(period) if period else "All time",
+                # ?kiosk=1: the wall screen, for a TV (the playlist player's word).
+                "wall": request.GET.get("kiosk") == "1",
                 "can_edit": can_edit,
                 "has_period_cells": any(c.get("metric") or c.get("dataset") for c in dashboard.layout),
             }
         )
         if can_edit:
             context["editor"] = self.editor(dashboard, user)
+            # Said while arranging: a channel name with one end here is a broken click.
+            context["link_gaps"] = link_gaps(dashboard.layout, shown=readable_ids(dashboard, user))
+            # ...and the Links panel: every channel, who sends on it and who listens.
+            context["links"] = board_links(dashboard, user).get("links", [])
         return context
 
     @staticmethod
@@ -761,6 +802,14 @@ class DashboardPageView(LoginRequiredMixin, TemplateView):
                 if may_read(m, user)
             ],
             "widgets": widget_choices() if getattr(user, "is_staff", False) else [],
+            # The channels this dashboard's cards use, for the Add card dialog's suggestions.
+            "channels": channel_directory(
+                (card_name(c), c, True)
+                for c in readable_layout(visible_layout(dashboard, user), user)
+                if isinstance(c, dict)
+            ),
+            # Cards that could send but don't yet: Listen to offers them, and switches them on.
+            "idle_senders": idle_senders(dashboard.layout, shown=readable_ids(dashboard, user)),
         }
 
 
@@ -905,6 +954,7 @@ class DashboardCardEditView(LoginRequiredMixin, View):
             "form": form,
             "object": saved,
             "cb_mode": "placed" if saved is not None else "cell",
+            "cb_cell_id": cell["id"],
             "cb_action": reverse("dashboards_card_edit", kwargs={"slug": dashboard.slug, "cell_id": cell["id"]}),
             "cb_visibility": "shared" if dashboard.is_shared else "personal",
             "cell_errors": getattr(form, "cell_errors", []),
@@ -927,6 +977,7 @@ class DashboardCardEditView(LoginRequiredMixin, View):
         else:
             values = {
                 "name": cell.get("title", ""),
+                "description": cell.get("about", ""),
                 "type": cell.get("type", ""),
                 "metric": cell.get("metric", ""),
                 "options": cell.get("options") or {},
@@ -948,6 +999,7 @@ class DashboardCardEditView(LoginRequiredMixin, View):
         kind = posted.get("type", "").strip()
         metric = posted.get("metric", "").strip()
         title = posted.get("name", "").strip()[:120]
+        about = posted.get("description", "").strip()  # the card's help text (the ⓘ), checked with the layout
         try:
             options = json.loads(posted.get("options") or "{}")
         except ValueError:
@@ -985,6 +1037,8 @@ class DashboardCardEditView(LoginRequiredMixin, View):
                 )
         if title:
             fresh["title"] = title
+        if about:
+            fresh["about"] = about
         conflict = False
         if not problems:
             from django.db import transaction
@@ -1008,11 +1062,11 @@ class DashboardCardEditView(LoginRequiredMixin, View):
                 else:
                     fresh.update({k: current[k] for k in ("x", "y", "w", "h") if k in current})
                     if same_design(current, fresh):
-                        # Only the title changed: keep the stored design byte for byte, so a
-                        # card stored before a rule tightened can still be renamed (X2-9).
+                        # Only the title or help changed: keep the stored design byte for byte,
+                        # so a card stored before a rule tightened can still be renamed (X2-9).
                         fresh = {
-                            **{k: v for k, v in current.items() if k != "title"},
-                            **({"title": fresh["title"]} if fresh.get("title") else {}),
+                            **{k: v for k, v in current.items() if k not in ("title", "about")},
+                            **{k: fresh[k] for k in ("title", "about") if fresh.get(k)},
                         }
                     before = dashboard.layout
                     dashboard.layout = [fresh if c.get("id") == cell_id else c for c in before]
@@ -1463,6 +1517,79 @@ class CellRowsView(MetricRowsView):
         return self.rows(request, source)
 
 
+def _exports_data(cell: dict[str, Any], ct: Any, user: Any) -> bool:
+    """Whether a card draws data a file can hold: a number, groups, a goal
+    list, or whatever its type's ``values`` hook gives, unless the type says
+    otherwise (``downloadable``: an info card, only when its widget has rows).
+    Not a note."""
+    if ct is None or cell.get("type") == "text":
+        return False
+    if ct.downloadable is not None:
+        return bool(ct.downloadable(cell, user))
+    return ct.values is not None or ct.single_value or cell.get("type") in ("metric", "metric_group", "goals")
+
+
+def _rows_csv_url(slug: str, cell: dict[str, Any], period: Optional[str]) -> str:
+    """The card's rows as CSV: its rows route with its drill-down design and period."""
+    query = {"format": "csv", "period": cell_period(cell, period) or "all", **drill_params(cell)}
+    url = reverse("dashboards_cell_rows", kwargs={"slug": slug, "cell_id": cell.get("id", "")})
+    return f"{url}?{urlencode(query)}"
+
+
+def card_downloads(
+    slug: str, cell: dict[str, Any], ct: Any, user: Any, period: Optional[str], rates: set[str]
+) -> dict[str, str]:
+    """A card's menu downloads: ``export_url`` (the data it draws, as CSV) and
+    ``rows_export_url`` (the rows behind its numbers), each "" when the card
+    has none or the viewer can't read it. A table's data is its rows, so it
+    gets the first only, pointing at them."""
+    out = {"export_url": "", "rows_export_url": ""}
+    if not cell.get("id") or cell_unreadable(cell, user) or not _exports_data(cell, ct, user):
+        return out
+    has_rows = ct.drillable and bool(cell.get("metric") or cell.get("dataset")) and cell.get("metric") not in rates
+    if ct.shows_rows:
+        out["export_url"] = _rows_csv_url(slug, cell, period) if has_rows else ""
+        return out
+    where = {"slug": slug, "cell_id": cell["id"]}
+    out["export_url"] = f"{reverse('dashboards_card_export', kwargs=where)}?{urlencode({'period': period or 'all'})}"
+    if has_rows:
+        out["rows_export_url"] = _rows_csv_url(slug, cell, period)
+    return out
+
+
+class DashboardCardExportView(LoginRequiredMixin, View):
+    """One card's data as CSV (``d/<slug>/cards/<cell_id>/export/``): what it
+    draws at the dashboard's period (``?period=``), from the same values
+    ``dashboard_snapshot`` reads (:func:`exports.card_table`). A table card's
+    data is its rows, so it goes to its rows CSV (every page)."""
+
+    def get(self, request: HttpRequest, slug: str, cell_id: str) -> HttpResponse:
+        dashboard = visible_or_404(Dashboard.objects.all(), request, slug=slug)
+        cell = dashboard.cell(cell_id)
+        if cell is None:
+            raise Http404
+        period = requested_period(request, dashboard.default_period)
+        ct = get_component_type(str(cell.get("type", "")))
+        if ct is not None and ct.shows_rows:
+            return redirect(_rows_csv_url(slug, cell, period))
+        entry = board_values(dashboard, request, period, only=cell_id)[0]
+        if entry.get("restricted"):
+            raise PermissionDenied
+        if entry.get("error"):
+            return HttpResponse(str(entry["error"]), status=400, content_type="text/plain")
+        table = card_table(entry)
+        if table is None:
+            raise Http404("This card has no data to download.")
+        headers, rows = table
+        name = slugify(str(cell.get("title") or cell.get("name") or "")) or slugify(cell_id) or "card"
+        response = HttpResponse(content_type="text/csv")
+        response["Content-Disposition"] = f'attachment; filename="{name}.csv"'
+        writer = SafeCsvWriter(response)
+        writer.writerow(headers)
+        writer.writerows(rows)
+        return response
+
+
 def _narrows_time(narrow: Any, metric: Metric) -> bool:
     """Whether a ``?narrow=`` tree constrains the metric's period field."""
     return bool(narrow) and bool(metric.period_field) and f'"{metric.period_field}"' in json.dumps(narrow)
@@ -1763,6 +1890,15 @@ class _OwnedCRUD(CRUDView):
 
 def _owner_cell(value: Any, obj: OwnedModel) -> str:
     return "Shared" if obj.owner_id is None else str(obj.owner)
+
+
+def _periods_cell(value: Any, obj: Any) -> str:
+    """A report's periods as its column headings read ("This month so far, Last
+    month"), not the stored keys; none is the one All-time column it shows.
+    Read from the row: the table hands a JSON field over already as text."""
+    keys = getattr(obj, "periods", None)
+    keys = keys if isinstance(keys, list) else []
+    return ", ".join(period_heading(str(k)) for k in keys if k) or "All time"
 
 
 def browse_prefill(params: Any, user: Any) -> dict[str, Any]:
@@ -2182,13 +2318,29 @@ class DashboardDuplicateMixin(_DuplicateMixin):
     def get_initial(self) -> dict[str, Any]:
         initial = super().get_initial()
         if initial.get("layout"):
-            initial["layout"], changed, dropped = _layout_for(self.request.user, initial["layout"])
-            if changed or dropped:
+            user = self.request.user
+            # What the person sees of the original, as the board page shows it: on a
+            # system board, not the widgets hidden from them (T5-9).
+            original = Dashboard.objects.filter(slug=self.request.GET.get("from", "").strip()).first()
+            seen = visible_layout(original, user) if original is not None else initial["layout"]
+            # A card whose data they can't open is left out: the page shows them only
+            # its place and title, and a copy of theirs couldn't draw it anyway
+            # ("would draw data you can't open"). Its definition — filter values,
+            # channels — never reaches the create page's hidden layout (G1-1, G1-2).
+            readable = [c for c in seen if not cell_unreadable(c, user)]
+            unreadable = len(seen) - len(readable)
+            # A publish a card can't send (stored before that rule) isn't copied (G1-2).
+            readable = [drop_inert_publish(c) for c in readable]
+            initial["layout"], changed, dropped = _layout_for(user, readable)
+            # Said on the page that offers the copy, not again when it is saved (G2-3).
+            if (changed or dropped or unreadable) and self.request.method == "GET":
                 said = []
                 if changed:
                     said.append(f"{changed} card(s) over someone else's personal metric now filter its data themselves")
                 if dropped:
                     said.append(f"{dropped} card(s) over a metric you can't use were left out")
+                if unreadable:
+                    said.append(f"{unreadable} card(s) whose data you can't open were left out")
                 messages.info(self.request, "; ".join(said) + ".")
         return initial
 
@@ -2253,6 +2405,7 @@ class DashboardCRUDView(_OwnedCRUD):
         "name",
         "slug",
         "description",
+        "about",
         "cover_image",
         "cover_alt",
         "default_period",
@@ -2322,7 +2475,8 @@ class ReportCRUDView(_OwnedCRUD):
     column_labels = {"updated_at": "Updated"}
     column_widths = {"owner": "140px"}
     link_field = "name"
-    field_transforms = {"owner": _owner_cell, "updated_at": "localtime"}
+    # Periods read as the report's column headings (the table view; REST and MCP keep the keys).
+    field_transforms = {"owner": _owner_cell, "periods": _periods_cell, "updated_at": "localtime"}
     url_base = "dashboards/reports"
     view_mixins = {Action.CREATE: [ReportDuplicateMixin], Action.DELETE: [ReportDeleteMixin]}
     displays = [ReportLibraryDisplay, TableDisplay]

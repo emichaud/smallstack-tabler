@@ -9,7 +9,7 @@ from __future__ import annotations
 
 from collections.abc import Iterable, Iterator
 from dataclasses import dataclass, field
-from typing import Any
+from typing import Annotated, Any, TypedDict
 
 from django.contrib.auth import get_user_model
 from django.contrib.auth.models import Group, Permission
@@ -457,7 +457,8 @@ def _beyond(actor: Any, granted: set[str]) -> list[str]:
 
 def directory_refusal(group: Group) -> str:
     """Why nobody here may change ``group``'s membership, or "": the group is
-    directory-managed (its declaration carries a ``directory_role``), so the
+    directory-managed (its declaration, or the Access pages, gave it a
+    ``directory_role``), so the
     directory sets membership at sign-in and a local change would be undone
     at the next one. ``SMALLSTACK_DIRECTORY_LOCAL_OVERRIDE`` lifts it."""
     from .directory import local_override_allowed, providers_seen
@@ -494,6 +495,10 @@ def membership_refusal(actor: Any, group: Group, member: bool) -> str:
         return refusal
     if not (actor.is_active and (actor.is_staff or actor.is_superuser)):
         return f"{actor.get_username()} is not staff; changing membership needs a staff account."
+    if not can_read_access(actor):
+        # The read bar every access write asks (REST did; the page, the CLI and
+        # an approval now ask it here too; G2-1).
+        return READ_ACCESS_REFUSAL
     if not actor.has_perm(CHANGE_MEMBERSHIP):
         return f"{actor.get_username()} lacks {CHANGE_MEMBERSHIP}, which changing membership needs."
     if member:
@@ -518,7 +523,8 @@ def set_membership(user: Any, group: Group, member: bool, *, actor: Any, source:
     as an :class:`AccessEvent`, a log line and a history entry. ``None`` is a
     local command. Otherwise, on every surface, ``actor`` must
 
-    - be staff and hold :data:`CHANGE_MEMBERSHIP`, and
+    - be staff, read access (:data:`READ_ACCESS`) and hold
+      :data:`CHANGE_MEMBERSHIP`, and
     - to *add* a member, hold every permission the group carries (see
       :func:`permissions_actor_lacks`), so a User manager can't hand out, or
       take, more than they have. Superusers hold everything; removal needs
@@ -585,6 +591,10 @@ def group_refusal(actor: Any, group: Group | None = None, *, action: str) -> str
     if actor is not None:
         if not (actor.is_active and (actor.is_staff or actor.is_superuser)):
             return f"{actor.get_username()} is not staff; changing groups needs a staff account."
+        if not can_read_access(actor):
+            # The page asks for it (it shows the group's members and grants);
+            # REST and the CLI ask the same here.
+            return READ_ACCESS_REFUSAL
         needed = {"create": ADD_GROUP, "delete": DELETE_GROUP}.get(action, MANAGE_GROUPS)
         if not actor.has_perm(needed):
             return f"{actor.get_username()} lacks {needed}, which this needs."
@@ -621,15 +631,116 @@ def _permission(name: str) -> Permission:
         raise GroupRefused(f"No permission {name!r} (app_label.codename).", 404) from exc
 
 
+GROUP_NAME_MAX = 150  # auth.Group.name
+
+
+def normalize_group_name(name: str) -> str:
+    """A group name as stored: NFC, without invisible format characters
+    (zero-width spaces and joiners), trimmed, every run of whitespace (a
+    non-breaking space included) one space."""
+    import unicodedata
+
+    text = unicodedata.normalize("NFC", name or "")
+    text = "".join(ch for ch in text if unicodedata.category(ch) != "Cf")
+    return " ".join(text.split())
+
+
+def group_name_key(name: str) -> str:
+    """What two group names must not share: the stored form, compatibility-
+    folded (fullwidth letters, decomposed accents) and casefolded (G9-7, G11-3)."""
+    import unicodedata
+
+    return unicodedata.normalize("NFKC", normalize_group_name(name)).casefold()
+
+
+#: Scripts with letters drawn like Latin ones (UTS #39's confusables are
+#: mostly these): a word mixing two of them is a lookalike of another name.
+_LOOKALIKE_SCRIPTS = frozenset({"LATIN", "CYRILLIC", "GREEK", "ARMENIAN", "CHEROKEE", "COPTIC"})
+
+#: The Greek letters drawn like Latin ones. The others (μ, Ω, Δ, λ, π, Σ, ...)
+#: are used as symbols in Latin names (*μService*, *Ωmega*) and can't be read
+#: as a Latin letter, so they count as no script (G1-9).
+_GREEK_LOOKALIKES = frozenset("ΑΒΕΖΗΙΚΜΝΟΡΤΥΧαγικνορυχ")
+
+
+def _script_letters(word: str) -> dict[str, list[str]]:
+    """The letters of ``word`` by look-alike script (Greek symbols left out)."""
+    import unicodedata
+
+    found: dict[str, list[str]] = {}
+    for ch in word:
+        if not ch.isalpha():
+            continue
+        script = unicodedata.name(ch, "").split(" ", 1)[0]
+        if script == "GREEK" and unicodedata.normalize("NFD", ch)[0] not in _GREEK_LOOKALIKES:
+            continue
+        if script in _LOOKALIKE_SCRIPTS:
+            found.setdefault(script, []).append(ch)
+    return found
+
+
+def mixed_script_word(name: str) -> str:
+    """The first word of ``name`` whose letters come from two of the scripts
+    that share shapes (Latin, Cyrillic, Greek, ...), or "". ``t3_сyr`` with a
+    Cyrillic ``с`` reads as ``t3_cyr`` (T3-10). Read after NFKC, as uniqueness
+    is (G1-8): math-bold or fullwidth letters are Latin ones. A name may hold
+    words in different scripts (*Ops Москва*); one word may not mix them.
+    Greek letters that look like no Latin one are symbols (*μService*)."""
+    import re
+    import unicodedata
+
+    folded = unicodedata.normalize("NFKC", name)
+    return next((w for w in re.split(r"[\W_]+", folded) if len(_script_letters(w)) > 1), "")
+
+
+def mixed_script_refusal(name: str) -> str:
+    """The refusal for a name :func:`mixed_script_word` finds, naming the
+    letter that's out of place, or ""."""
+    word = mixed_script_word(name)
+    if not word:
+        return ""
+    letters = _script_letters(word)
+    odd = min(letters, key=lambda script: (len(letters[script]), script == "LATIN"))
+    return (
+        f"{word!r} mixes {' and '.join(sorted(letters))} letters ({letters[odd][0]!r} is {odd}), so it can be read "
+        "as another name; write each word in one script."
+    )
+
+
+def group_name_refusal(name: str, *, group: Group | None = None) -> str:
+    """Why ``name`` can't name a group (``group`` when renaming it), or "":
+    empty, longer than the column (SQLite would store it, Postgres refuses),
+    only digits (it would read as an id on REST and the CLI, which accept a
+    group by name or pk), or the name of another group, ignoring case (so
+    *Blog editors* and *blog editors* can't both exist)."""
+    if not name:
+        return "A group needs a name."
+    if len(name) > GROUP_NAME_MAX:
+        return f"A group name is at most {GROUP_NAME_MAX} characters (this one is {len(name)})."
+    if name.isdigit():
+        return f"{name!r} is only digits, which reads as a group id; add a word."
+    mixed = mixed_script_refusal(name)
+    if mixed:
+        return mixed
+    # Compared in Python: SQLite's iexact folds ASCII only, and lookalikes
+    # (non-breaking or doubled spaces, Unicode case) must collide too (G9-7).
+    key = group_name_key(name)
+    others = Group.objects.exclude(pk=group.pk) if group is not None else Group.objects.all()
+    taken = next((g for g in others.only("pk", "name") if group_name_key(g.name) == key), None)
+    if taken is not None:
+        same = taken.name == name
+        return f"A group named {taken.name!r} already exists." + ("" if same else " Names are matched ignoring case.")
+    return ""
+
+
 def create_group(name: str, *, actor: Any, source: str) -> Group:
     refusal = group_refusal(actor, action="create")
     if refusal:
         raise GroupRefused(refusal)
-    name = (name or "").strip()
-    if not name:
-        raise GroupRefused("A group needs a name.", 400)
-    if Group.objects.filter(name=name).exists():
-        raise GroupRefused(f"A group named {name!r} already exists.", 400)
+    name = normalize_group_name(name)
+    bad = group_name_refusal(name)
+    if bad:
+        raise GroupRefused(bad, 400)
     with acting_as(actor, source):
         return Group.objects.create(name=name)
 
@@ -639,13 +750,12 @@ def rename_group(group: Group, name: str, *, actor: Any, source: str) -> bool:
     refusal = group_refusal(actor, group, action="rename")
     if refusal:
         raise GroupRefused(refusal)
-    name = (name or "").strip()
-    if not name:
-        raise GroupRefused("A group needs a name.", 400)
+    name = normalize_group_name(name)
     if name == group.name:
         return False
-    if Group.objects.filter(name=name).exclude(pk=group.pk).exists():
-        raise GroupRefused(f"A group named {name!r} already exists.", 400)
+    bad = group_name_refusal(name, group=group)
+    if bad:
+        raise GroupRefused(bad, 400)
     with acting_as(actor, source):
         group.name = name
         group.save(update_fields=["name"])
@@ -654,16 +764,21 @@ def rename_group(group: Group, name: str, *, actor: Any, source: str) -> bool:
 
 def set_group_permission(group: Group, perm: str, held: bool, *, actor: Any, source: str) -> bool:
     """Grant ``perm`` (``app_label.codename``) to the group, or take it away.
-    Granting needs the actor to hold it themselves (a superuser holds all):
-    nobody hands a group more than they have. Returns whether anything changed."""
+    Either needs the actor to hold it themselves (a superuser holds all):
+    nobody changes what a group grants beyond what they have. Returns whether
+    anything changed."""
     refusal = group_refusal(actor, group, action="permissions")
     if refusal:
         raise GroupRefused(refusal)
     permission = _permission(perm)
-    if held and actor is not None and not actor.is_superuser and not actor.has_perm(perm):
+    if actor is not None and not actor.is_superuser and not actor.has_perm(perm):
+        # Both ways: taking a permission off a group (access.sign_accessreview
+        # off Access attester) changes what its members may do as much as
+        # giving one does.
+        verb, where = ("grant", "give it to") if held else ("remove", "take it off")
         raise GroupRefused(
-            f"{actor.get_username()} can't grant {perm}: they don't hold it. "
-            "Only someone holding a permission (or a superuser) may give it to a group."
+            f"{actor.get_username()} can't {verb} {perm}: they don't hold it. "
+            f"Only someone holding a permission (or a superuser) may {where} a group."
         )
     is_held = group.permissions.filter(pk=permission.pk).exists()
     if is_held == held:
@@ -679,10 +794,18 @@ def set_group_permission(group: Group, perm: str, held: bool, *, actor: Any, sou
 def delete_group(group: Group, *, actor: Any, source: str) -> None:
     """Deleting a group takes what it granted from every member; the members
     stay. Recorded as ``group_deleted`` (and the signals record each member's
-    removal)."""
+    removal). A directory-managed group with members is refused: deleting it
+    removes members the directory put there, a local membership change; make
+    it local first (which needs ``accounts.change_user``), then delete it."""
     refusal = group_refusal(actor, group, action="delete")
     if refusal:
         raise GroupRefused(refusal)
+    managed = managed_for(group)
+    if managed is not None and managed.directory_role and group.user_set.exists():
+        raise GroupRefused(
+            f"{group.name!r} is directory-managed and has members, which the directory put there. "
+            "Make it local first, then delete it."
+        )
     with acting_as(actor, source):
         group.delete()
 
@@ -696,12 +819,22 @@ def suggested_role(name: str) -> str:
     return ".".join(w[:1].upper() + w[1:] for w in words)[:100]
 
 
-def directory_role_refusal(actor: Any, group: Group) -> str:
+def directory_role_refusal(actor: Any, group: Group, *, linking: bool = True) -> str:
     """Why ``actor`` may not mark ``group`` directory-managed (or unmark it)
     here, or "". The page's equivalent of ``register_group(...,
     directory_role=)``: needs ``auth.change_group``; a group declared in code
     takes its role from the declaration (``directory_role=`` or
-    ``map_directory_role``) instead."""
+    ``map_directory_role``) instead.
+
+    ``linking`` (setting a role, or changing the role or the staff flag) also
+    decides who ends up in the group: from the next sign-in the directory adds
+    whoever carries the role, makes them staff if asked, and drops local
+    members it doesn't send. So it takes the membership bar as well, the one
+    :func:`membership_refusal` applies to adding a member: staff holding
+    :data:`CHANGE_MEMBERSHIP` (who may also make an account staff) and every
+    permission the group grants. Unmarking keeps the members it has, so it
+    needs :data:`CHANGE_MEMBERSHIP` (as removing a member does), not the
+    subset rule."""
     refusal = group_refusal(actor, None, action="permissions") if actor is not None else ""
     if refusal:
         return refusal
@@ -710,7 +843,69 @@ def directory_role_refusal(actor: Any, group: Group) -> str:
             f"{group.name!r} is declared in code: set its directory role there "
             "(register_group(..., directory_role=) or map_directory_role)."
         )
+    if actor is not None and not linking and not actor.has_perm(CHANGE_MEMBERSHIP):
+        # Making it local again stops the directory removing members, which
+        # keeps people in it the directory is taking out: a membership call.
+        return (
+            f"{actor.get_username()} lacks {CHANGE_MEMBERSHIP}: making {group.name!r} local again keeps members "
+            "the directory would remove, which needs the same permission as removing members."
+        )
+    if actor is not None and linking:
+        name = actor.get_username()
+        if not actor.has_perm(CHANGE_MEMBERSHIP):
+            return (
+                f"{name} lacks {CHANGE_MEMBERSHIP}: handing the membership of {group.name!r} to the directory "
+                "decides who is in it, which needs the same permission as adding members."
+            )
+        missing = permissions_actor_lacks(actor, group)
+        if missing:
+            shown = ", ".join(missing[:10]) + (f" and {len(missing) - 10} more" if len(missing) > 10 else "")
+            return (
+                f"{name} can't hand the membership of {group.name!r} to the directory: it grants "
+                f"{len(missing)} permission{'s' if len(missing) != 1 else ''} they don't hold ({shown}). "
+                "Only someone holding all of a group's permissions (or a superuser) may decide who is in it."
+            )
     return ""
+
+
+def check_directory_role(group: Group, role: str, *, actor: Any) -> str:
+    """The checks :func:`set_directory_role` makes before writing, on their
+    own (a REST PATCH asks them before renaming, so a refused role writes
+    nothing, not even a log line; G9-1). Returns the role, validated; raises
+    :class:`GroupRefused`."""
+    from .directory import directory_groups
+    from .registry import role_claims, validate_directory_role
+
+    refusal = directory_role_refusal(actor, group, linking=bool(role))
+    if refusal:
+        raise GroupRefused(refusal)
+    try:
+        role = validate_directory_role(role)
+    except ValueError as exc:
+        raise GroupRefused(str(exc), 400) from exc
+    if role:
+        # Matched ignoring case (T6-6): Blog.Editors on one group and blog.editors
+        # on another would let a directory's casing pick the group.
+        key = role.casefold()
+        taken = next(
+            (m for value, m in directory_groups().items() if value.casefold() == key and m.group_id != group.pk), None
+        )
+        if taken is not None:
+            same = taken.directory_role == role
+            raise GroupRefused(
+                f"Role {role!r} already belongs to group {taken.group.name!r}."
+                + ("" if same else " Role keys are matched ignoring case."),
+                400,
+            )
+        for value, owner, how in role_claims():
+            if value.casefold() == key and owner != group.name:
+                # One value, one group (T2-1): an accepts= alias counts as much as a directory_role.
+                raise GroupRefused(
+                    f"Role {role!r} is already {how} in code by group {owner!r}; one role value means one group"
+                    + ("." if value == role else " (role keys are matched ignoring case)."),
+                    400,
+                )
+    return role
 
 
 def set_directory_role(group: Group, role: str, *, staff: bool = False, actor: Any, source: str) -> bool:
@@ -727,29 +922,10 @@ def set_directory_role(group: Group, role: str, *, staff: bool = False, actor: A
 
     Unmarked: the group is local again with the members it has. Both are
     recorded as ``directory_role_set``. Returns whether anything changed."""
-    from .directory import directory_groups
     from .record import record
-    from .registry import role_claims, validate_directory_role
 
-    refusal = directory_role_refusal(actor, group)
-    if refusal:
-        raise GroupRefused(refusal)
-    try:
-        role = validate_directory_role(role)
-    except ValueError as exc:
-        raise GroupRefused(str(exc), 400) from exc
+    role = check_directory_role(group, role, actor=actor)
     staff = bool(role) and staff
-    if role:
-        taken = directory_groups().get(role)
-        if taken is not None and taken.group_id != group.pk:
-            raise GroupRefused(f"Role {role!r} already belongs to group {taken.group.name!r}.", 400)
-        for value, owner, how in role_claims():
-            if value == role and owner != group.name:
-                # One value, one group (T2-1): an accepts= alias counts as much as a directory_role.
-                raise GroupRefused(
-                    f"Role {role!r} is already {how} in code by group {owner!r}; one role value means one group.",
-                    400,
-                )
     managed = managed_for(group)
     before = (managed.directory_role or "", managed.grants_staff) if managed else ("", False)
     if before == (role, staff):
@@ -765,7 +941,13 @@ def set_directory_role(group: Group, role: str, *, staff: bool = False, actor: A
         record(
             AccessEvent.Kind.DIRECTORY_ROLE_SET,
             group=group,
-            detail={"from": before[0], "to": role, "staff": staff, "members": group.user_set.count()},
+            detail={
+                "from": before[0],
+                "to": role,
+                "staff": staff,
+                "from_staff": before[1],
+                "members": group.user_set.count(),
+            },
         )
     group._state.fields_cache.pop("managed", None)  # the reverse accessor's cached row is stale now
     return True
@@ -779,6 +961,8 @@ def direct_permission_refusal(actor: Any, user: Any) -> str:
         return ""
     if not (actor.is_active and (actor.is_staff or actor.is_superuser)):
         return f"{actor.get_username()} is not staff; changing permissions needs a staff account."
+    if not can_read_access(actor):
+        return READ_ACCESS_REFUSAL  # the page asks for it too
     if not actor.has_perm(CHANGE_MEMBERSHIP):
         return f"{actor.get_username()} lacks {CHANGE_MEMBERSHIP}, which this needs."
     if user.is_superuser and not actor.is_superuser:
@@ -804,9 +988,76 @@ def remove_direct_permission(user: Any, perm: str, *, actor: Any, source: str) -
 # --- Wire payloads ----------------------------------------------------------------
 # One shape for REST, MCP and ``manage.py access --json``: what the Access
 # pages show, as JSON.
+# The MCP tools derive their outputSchema from these TypedDicts.
 
 
-def _event_payload(event: AccessEvent) -> dict[str, Any]:
+class EventPayload(TypedDict):
+    """One recorded access change."""
+
+    at: str
+    kind: str
+    grant: Annotated[bool, "True when the change gave access, False when it took it away."]
+    actor: str | None
+    subject: str | None
+    group: str | None
+    permission: str | None
+    source: str
+    request_id: str
+    detail: Annotated[Any, "Kind-specific detail of the change."]
+
+
+class ExplanationPayload(TypedDict):
+    """Whether an account holds a permission, and why."""
+
+    username: str
+    permission: str
+    allowed: bool
+    exists: Annotated[bool, "False when no such permission is defined."]
+    reasons: list[str]
+
+
+class GroupMembershipPayload(TypedDict):
+    name: str
+    since: Annotated[str | None, "When the account was added, when recorded."]
+    added_by: str | None
+    source: str | None
+
+
+class DirectoryIdentityPayload(TypedDict):
+    provider: str
+    subject: str
+    email: str
+    last_seen: str
+    roles: Annotated[list[Any], "The roles the provider sent at the last sign-in."]
+
+
+class PermissionGrantPayload(TypedDict):
+    permission: Annotated[str, "app_label.codename"]
+    name: str
+    app: str
+    sources: Annotated[list[str], "superuser, group:<name> or direct."]
+
+
+class UserPayload(TypedDict):
+    """Everything the account's Access page shows."""
+
+    username: str
+    email: str
+    active: bool
+    staff: bool
+    superuser: bool
+    last_login: str | None
+    date_joined: str
+    directory: list[DirectoryIdentityPayload]
+    groups: list[GroupMembershipPayload]
+    direct_permissions: list[str]
+    permissions: list[PermissionGrantPayload]
+    permission_count: int
+    active_tokens: int
+    events: list[EventPayload]
+
+
+def _event_payload(event: AccessEvent) -> EventPayload:
     return {
         "at": event.at.isoformat(),
         "kind": event.kind,
@@ -821,11 +1072,11 @@ def _event_payload(event: AccessEvent) -> dict[str, Any]:
     }
 
 
-def event_payloads(events: Iterable[AccessEvent]) -> list[dict[str, Any]]:
+def event_payloads(events: Iterable[AccessEvent]) -> list[EventPayload]:
     return [_event_payload(e) for e in events]
 
 
-def explanation_payload(user: Any, perm: str) -> dict[str, Any]:
+def explanation_payload(user: Any, perm: str) -> ExplanationPayload:
     answer = explain(user, perm)
     return {
         "username": user.get_username(),
@@ -836,11 +1087,11 @@ def explanation_payload(user: Any, perm: str) -> dict[str, Any]:
     }
 
 
-def user_payload(user: Any, *, events: int = 10) -> dict[str, Any]:
+def user_payload(user: Any, *, events: int = 10) -> UserPayload:
     """Everything the user's Access page shows: flags, groups with when and by
     whom, direct permissions, every effective permission with its sources,
     live tokens and the last few changes."""
-    groups = []
+    groups: list[GroupMembershipPayload] = []
     for group in user.groups.order_by("name"):
         since = group_source_event(user, group)
         groups.append(

@@ -68,6 +68,6 @@ def test_a_stale_save_is_refused_and_says_so(owner_client: tuple[Client, Blog]) 
     resp = client.post(url, _form(blog, name="Mine", _row_version=version))
     assert resp.status_code == 200
     html = resp.content.decode()
-    assert 'class="alert alert-danger"' in html and "Someone saved this since you opened it" in html
+    assert 'class="alert alert-danger crud-form-errors"' in html and "Someone saved this since you opened it" in html
     blog.refresh_from_db()
     assert blog.name == "Moved meanwhile"

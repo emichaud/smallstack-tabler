@@ -10,6 +10,8 @@ behind a test still applies, a Tabler test covers it (named in the reason).
 
 Add a file here only when it tests upstream chrome the Tabler shell doesn't
 render; a test of behaviour (a form, a message, a header tag) gets ported.
+A key may also be one test's node id (``file::Class::test``), for a file whose
+other tests still apply.
 """
 
 from __future__ import annotations
@@ -30,12 +32,25 @@ UPSTREAM_CHROME_TESTS: dict[str, str] = {
         "upstream's palette swatches; Tabler picks colours in its settings panel"
     ),
     "apps/website/tests/test_public_menu.py": "upstream's public header Menu; the Tabler navbar replaces it",
+    "apps/smallstack/tests/test_smallstack.py::TestTopbarNav::test_topbar_nav_renders": (
+        "upstream's top bar (.topbar-nav-auto); Tabler's navbar is covered by "
+        "apps/tabler/tests/test_navbar_aria_current.py"
+    ),
+    "apps/smallstack/tests/test_smallstack.py::TestTopbarNav::test_enabled_with_items": (
+        "upstream's top bar (nav.topbar-nav); Tabler's navbar draws the nav registry itself"
+    ),
+    "apps/dashboards/tests/test_px4_load_order.py::test_the_omnibar_overlay_css_isnt_render_blocking": (
+        "upstream's topbar omnibar trigger; the Tabler navbar has no omnibar"
+    ),
+    "apps/dashboards/tests/test_px4_load_order.py::test_the_dashboard_page_leaves_out_the_admin_form_styles": (
+        "asserts every other page loads Django admin's forms.css; the Tabler shell loads none"
+    ),
 }
 
 
 def pytest_collection_modifyitems(config: pytest.Config, items: list[pytest.Item]) -> None:
     for item in items:
         path = item.nodeid.split("::", 1)[0]
-        reason = UPSTREAM_CHROME_TESTS.get(path)
+        reason = UPSTREAM_CHROME_TESTS.get(item.nodeid.split("[", 1)[0]) or UPSTREAM_CHROME_TESTS.get(path)
         if reason:
             item.add_marker(pytest.mark.skip(reason=f"Tabler fork: {reason}"))

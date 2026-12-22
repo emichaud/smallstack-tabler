@@ -78,7 +78,15 @@ against the Tabler navbar. Don't edit them, and don't port the chrome: add the
 file to `UPSTREAM_CHROME_TESTS` in `apps/tabler/pytest_plugin.py` with the
 reason. If the behaviour behind the test still applies (aria-current, a
 message container, a meta tag, a form that works without JavaScript), port
-it into the Tabler templates and cover it under `apps/tabler/tests/`.
+it into the Tabler templates and cover it under `apps/tabler/tests/`. When
+only some tests in a file are chrome, key the entry by the test's node id
+(`file::Class::test`) instead of skipping the whole file.
+
+Some upstream checks read a marker sentence out of a shared include. Upstream's
+row-version test looks for "Every edit page that carries a row version shows
+them through this." in `smallstack/includes/form_errors.html`. The Tabler copy
+in `apps/tabler/templates/smallstack/includes/` (the Tabler alert every edit
+page shows) keeps that sentence word for word in its comment.
 
 Watch for upstream moving behaviour from JavaScript to the server: in v0.36
 the cookie banner became server-rendered and `cookie_banner.js` stopped

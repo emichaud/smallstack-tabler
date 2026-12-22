@@ -4,7 +4,7 @@
 
 {% block title %}{% if object %}{{ object.name }} — edit report{% else %}New report{% endif %}{% endblock %}
 {% block breadcrumbs %}{% endblock %}
-{% block extra_css %}<link rel="stylesheet" href="{% static 'dashboards/css/dashboards.css' %}">{% endblock %}
+{% block extra_css %}<link rel="stylesheet" href="{% static 'dashboards/css/dashboards.css' %}"><link rel="stylesheet" href="{% static 'dashboards/css/dashboards-editor.css' %}"><link rel="stylesheet" href="{% static 'dashboards/css/dashboards-pages.css' %}">{% endblock %}
 
 {% block page_header %}
 <div class="page-header-bleed page-header-with-actions">
@@ -32,7 +32,7 @@
 <form method="POST" class="crud-form" id="rf-form" novalidate data-creating="{% if object %}0{% else %}1{% endif %}" data-preview-url="{% url 'dashboards_api_report_preview' %}" data-rows-url="{% url 'dashboards_metric_rows' 'METRIC' %}">
     {% csrf_token %}
     {% include "dashboards/includes/opened_input.html" %}
-    {% if form.non_field_errors %}<div class="crud-form-errors" role="alert">{% for e in form.non_field_errors %}<p class="crud-error">{{ e }}</p>{% endfor %}</div>{% endif %}
+    {% include "dashboards/includes/conflict_errors.html" with errors=form.non_field_errors %}
     <div class="mb-grid">
         <div>
             {# ── Identity ──────────────────────────────────────── #}

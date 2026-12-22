@@ -8,6 +8,290 @@ listed, no downstream migration is required.
 
 ---
 
+## v0.40.0 — dataset filter keys are checked, markdown lists render as written, MCP refusals and argument types, gunicorn workers
+
+The CHANGELOG's *Upgrading from 0.39.0* says the same in brief, one entry here for each of its
+lines (`test_upgrading_covers_the_changelog.py` holds them to it). Two data migrations,
+`activity 0007` and `telemetry 0003` (they redact the access API's paths in the request log and in
+the captured log records); no `INSTALLED_APPS` changes; one settings line for a project with its own
+`SQLITE_OPTIONS` (the last entry).
+
+**A dataset's Python API refuses a filter key it doesn't take.**
+- *Who is affected:* code calling `rows()` / `series()` / `scalar()` / `count()` / `queryset()` with
+  a dict it didn't build key by key: a whole `request.GET`, a form's `cleaned_data`, a dict carrying
+  paging or display options.
+- A non-blank key that isn't a filter, or a lookup its column doesn't take (`notes__isnull`), raises
+  `ValueError` naming it and listing the filters. Through v0.39.0 it was ignored, so the call returned
+  every row. A blank value (`""`, `None`) is still treated as absent.
+- *Migration:* keep only the keys the dataset filters on. `ds.filter_column_types()` names them; a
+  key is a filter's name or `<name>__<lookup>`:
+
+  ```python
+  names = ds.filter_column_types()
+  filters = {k: v for k, v in request.GET.items() if k.partition("__")[0] in names}
+  rows = ds.rows(request=request, filters=filters)
+  ```
+
+  A lookup on a real column that the column doesn't take still raises; catch `ValueError` where the
+  keys come from a person. A primary-key lookup (`{"id": 5}`) is refused unless the dataset's
+  `filterable=` names `"id"`. REST and MCP callers were already refused, and REST drops a browser's
+  key that names no column (`utm_source`).
+
+**Markdown lists render as written.**
+- *Who is affected:* content rendered by `render_markdown` (runbook pages, blog posts and their
+  preview, CRUD markdown previews, markdown cards) and your own help pages.
+- A list straight after a paragraph is a list; a bulleted list followed by a numbered one, with or
+  without a blank line, is two lists; a list nested 2 or 3 spaces nests; a numbered list keeps its
+  starting number; a code fence indented inside a list item is a code block in that item.
+- *Migration:* content that relied on the old rendering, a `- ` line meant to stay inside a paragraph,
+  now shows a list: escape the marker (`\- `) or join it to the line above. Blog posts keep the HTML
+  stored when they were saved; to re-render them all, run
+  `uv run python manage.py blog_rerender --all` (`--dry-run` first says how many).
+
+**MCP: the access read tools refuse with `not_permitted`.**
+- *Who is affected:* an MCP client, agent prompt or test that reads the refusal of
+  `access_explain_user`, `access_check_permission` or `access_findings` for a caller without
+  `accounts.view_user`, and matches its code.
+- Those three refused with `forbidden`, a code no other tool sends; they now send `not_permitted`,
+  the code every tool uses for "you may not". The message and the `isError` flag are unchanged.
+- *Migration:* match `not_permitted` where you matched `forbidden` (`out["error"]["code"]`). The
+  vocabulary is `apps.mcp.server.REFUSAL_CODES`, listed in `docs/skills/mcp/write-a-custom-tool.md`.
+
+**MCP refuses a wrong-typed argument before the tool runs.**
+- *Who is affected:* MCP clients and agents that send a value of another type than the tool's
+  `inputSchema` declares, and tools of your own whose schema leaves out a type they take.
+- A value whose type the property doesn't declare (a number for a `string`, `"x"` or `"true"` for an
+  `integer` or `boolean`), or `arguments` that isn't an object, is refused `invalid_argument`, naming
+  the argument. These used to reach the tool, and either worked by luck or answered JSON-RPC `-32603`.
+  A numeric string for an `integer` / `number` and `null` for any argument still pass.
+- *Migration:* send the declared type. In a tool of your own, declare every type the handler takes
+  (`"type": ["integer", "string"]` for an id that may be a slug). `apps/mcp/tests/test_argument_types.py`
+  runs over every registered tool, yours included.
+
+**`WEB_CONCURRENCY` over 4 per CPU core runs 4 per core.**
+- *Who is affected:* deploys that set more Gunicorn workers than 4 per core, and images that replace
+  the shipped entrypoint (`docker-entrypoint.sh`).
+- `gunicorn.conf` cuts the value to 4 per core (and one under 1 to 1), with a warning in the log.
+  The cores are the ones the container may use: its CPU quota (`--cpus`, a Kubernetes CPU limit),
+  rounded up, or the CPUs it may run on (`--cpuset-cpus`), not the host's. The
+  entrypoint now unsets a value that isn't a whole number, or is empty, before it starts gunicorn
+  (`scripts/gunicorn-env.sh`), because gunicorn reads the variable with `int()` before
+  `gunicorn.conf` and stopped on it.
+- *Migration:* to run more workers than that on purpose, set `GUNICORN_CMD_ARGS="--workers N"` (it
+  overrides the file). An entrypoint of your own sources `scripts/gunicorn-env.sh` before `exec`ing
+  gunicorn, or keeps a whole number in the variable.
+
+**The runbook's Edit content page saves every change as a new version.**
+- *Who is affected:* people who used the page's *New version* switch left off to edit a version in
+  place, and tests or scripts that post to `/smallstack/runbook/documents/<pk>/edit-content/` and
+  expect the version number to stay the same.
+- The switch is gone: every save that changes the text cuts a new version, so what it replaces stays
+  in the history, and an agent holding the old number (`expected_version`) is refused. The page also
+  carries the head's content version (`_content_version`): a save over a write made while it was
+  open, an agent's append included, is refused with the typed text kept.
+- *Migration:* expect the version to go up by one after a page save. An in-place change stays
+  available to code and agents (`service.write_version(mode="overwrite")`, `on_exists="overwrite"`).
+
+**An edit page's row version covers only the many-to-many fields its form edits.**
+- *Who is affected:* a CRUDView (or a `RowVersionMixin` `UpdateView`) whose form saves a
+  many-to-many field without a form field of that name: a text box of tag names, an `on_form_valid`
+  hook that calls `.set()`, a model `save()` that clears one.
+- Through v0.39.0 an edit page's version covered every many-to-many field of the row, so an
+  account's edit page was refused after a group membership change it neither shows nor saves. A
+  page's version (`row_versions.page_version(obj, form)`) now covers every column and only the
+  many-to-many fields its form has a field for. REST's `ETag` and MCP's `row_version` are unchanged.
+- *Migration:* on such a form, name the field so a change to it made while the page is open still
+  refuses the save:
+
+  ```python
+  class PostForm(forms.ModelForm):
+      row_version_many_to_many = ("tags",)  # saved through tag_names
+  ```
+
+  A view that saves a second row (an account and its profile) overrides `row_version(form, lock=False)`
+  and joins them with `row_versions.combined(...)` (`apps/usermanager/views.py`).
+
+**REST group writes refuse a key they don't take.**
+- *Who is affected:* a script or agent that creates or patches a group over REST with keys the
+  endpoint doesn't take: a `permissions` list, a whole group as read back (`members`, `drift`, ...).
+- Through v0.39.0 such a key was ignored: `POST {"name": "x", "permissions": [...]}` answered 201
+  with a group that granted nothing. It is now a 400, `Unknown key(s) [...]; this write takes [...]`,
+  and nothing is created or changed, as the MCP tools refuse an unknown argument.
+- *Migration:* send only `name` to create; `name`, `directory_role` and `staff` to patch. Grant a
+  permission with `PUT /smallstack/api/access/groups/{group}/permissions/{perm}/`.
+
+**The log's access events need `accounts.view_user`.**
+- *Who is affected:* a staff account, script or agent without `accounts.view_user` that reads the
+  `apps.access` log lines (who was added to which group, a permission granted) from the log viewer,
+  `/api/logger/`, the `logs_*` MCP tools or the `smallstack_log_records` dataset; and code calling
+  `apps.telemetry.queries` on a person's behalf.
+- Through v0.39.0 every staff account read them there, though the Access pages, REST and MCP ask
+  `accounts.view_user`. They are now left out for such an account (a record's detail is 404 /
+  `not_found`); a holder of the permission, or a superuser, sees them as before. The `logs` command
+  still reads everything.
+- *Migration:* give the account that reads them the Access reviewer group (or `accounts.view_user`).
+  Code that calls `search_records`, `get_record` or `logger_counts` for a person passes `viewer=user`;
+  without it the call reads every record, as an internal caller. To restrict an app's own logger the
+  same way: `restrict_logger("apps.myapp", may_read)` in its `ready()`.
+
+**A group name in another alphabet that reads as an existing one is taken.**
+- *Who is affected:* a project with group names written wholly in Cyrillic, Greek, Armenian,
+  Cherokee or Coptic letters that look like a Latin name (`ТОР` and `TOP`), and one that declares in
+  `groups.py` a name an existing group only looks like.
+- A word mixing alphabets was refused already. Through v0.39.0 a name written wholly in one of them
+  was a different name from its Latin look-alike; now `group_name_key` reads each letter drawn like a
+  Latin one as that letter, so creating or renaming to it is refused (400 on REST, the form's error
+  on the page, admin and Explorer, `CommandError` from the CLI). Two such groups made before keep
+  their names and work as before; renaming either to anything else is fine.
+- *Migration:* none for most projects. Run the check below to find look-alike pairs (a declared
+  name's look-alike is not adopted; see the next entry but one):
+
+  ```python
+  from apps.access.services import colliding_group_names
+  print(colliding_group_names())  # e.g. [['TOP', 'ТОР'], ['va', 'να']]
+  ```
+
+  It applies the same rule a create or rename does (`group_name_match`: case, spacing, look-alike
+  letters in either case), so it lists case pairs made before names were unique ignoring case too.
+
+**A declaration that several existing groups match equally well adopts none of them.**
+- *Who is affected:* a project whose database holds two or more groups that a name in `groups.py`
+  matches the same way: differing from it only by case or spacing (`ops` and `OPS`, made before
+  names were unique ignoring case).
+- The sync prefers a group of the exact name, then a case or spacing variant, and adopts the one it
+  finds (a look-alike is never adopted; see above). With more than one case or spacing variant it
+  now renames none and grants nothing: the declared group doesn't exist until a person settles it. `migrate` prints it, the log
+  has a warning, `sync_groups()` lists it under `ambiguous`, and `manage.py check` warns
+  `access.W003`.
+- *Migration:* if `access.W003` appears, rename all but the group the declaration means (the Access
+  page, or `manage.py access group rename <group> <name>`), then run `manage.py migrate`.
+
+**A declaration never adopts a group that only looks like its name.**
+- *Who is affected:* a project that declares in `groups.py` a name an existing group matches only
+  through look-alike letters: Cyrillic `тор2` beside a declared `TOP2` (read in capitals), Turkish
+  `fıles` beside `files`, Cyrillic `ТОР` beside `TOP`.
+- Through v0.39.0 the sync made the declared group beside it, a different name then. The two names
+  now collide (see the look-alike entry above), and adopting the existing group would rename it and
+  give the declared permissions to whoever is in a group someone else named. So only the exact name
+  or a case or spacing variant is adopted; a look-alike-only match adopts nothing and makes nothing,
+  and the declaration is skipped until a person renames one. `migrate` prints it, the log has a warning,
+  `sync_groups()` lists it under `lookalike`, and `manage.py check` warns `access.W004`.
+- *Migration:* if `access.W004` appears, decide whether the existing group is the one the
+  declaration means. If it is, rename it to the declared name (the Access page, or
+  `manage.py access group rename <group> <name>`); its members get the declared permissions on the
+  next `manage.py migrate`. If not, rename it (or the declaration) to a name that doesn't collide,
+  then run `manage.py migrate`.
+
+**Explorer shows only the rows a ModelAdmin's own `get_queryset(request)` keeps.**
+- *Who is affected:* a project with a ModelAdmin that declares `get_queryset` for a model Explorer
+  lists (registered with `explorer.register`, `explorer_enabled`, or `EXPLORER_DISCOVER_ALL`).
+- Through v0.39.0 Explorer read every row of the model and only the admin changelist applied it.
+  Explorer now keeps only the rows that `get_queryset(request)` returns for the same person, on
+  every Explorer surface for that model. A `get_queryset` that only annotates or orders changes
+  nothing. `LogRecordAdmin` declares one: the access events need `accounts.view_user` there too.
+- *Migration:* none, unless the admin's `get_queryset` narrows rows on purpose for the changelist
+  alone; then give Explorer a ModelAdmin of its own (`explorer.register(Model, OtherAdmin)`).
+
+**Explorer's context helpers without `user=` hide the rows a ModelAdmin narrows.**
+- *Who is affected:* code that calls `explorer.get_group_context()`, `get_app_context()` or
+  `get_model_context()` without `user=` for a model whose ModelAdmin declares `get_queryset`
+  (Log records, in SmallStack).
+- Through v0.39.0 these counted and listed every row; the composability doc's example called them
+  that way, so a page built from it showed the access events to any staff account. Without `user`
+  they now narrow those rows as for a signed-out viewer. Models are still all listed. An admin
+  `get_queryset` that can't take a signed-out viewer (`filter(owner=request.user)`) gives no rows
+  for that model and a warning naming it (`apps.explorer.registry`), not an error.
+- *Migration:* pass `user=request.user` on a page. Code that wants every row queries the model's
+  manager.
+
+**The request log records the access API's paths without the user, group or permission.**
+- *Who is affected:* anyone who reads, searches or groups the request log (the Activity pages, the
+  `smallstack_requests` dataset, the API doctor, Explorer) for access API calls by user or group.
+- The middleware now stores `/smallstack/api/access/users/***/groups/***/` for a membership change
+  (and `***` for the user, group and permission on every `/api/access/` route), since every staff
+  account reads the request log. `migrate` runs `activity 0007`, which rewrites the rows already
+  stored, and `telemetry 0003`, which does the same for the log records captured before (a `Not
+  Found:` or `Method Not Allowed:` line naming the path, in the log viewer); neither can be undone.
+- *Migration:* none. Find who changed what in the access events (`/smallstack/access/events/`, or
+  `GET /smallstack/api/access/events/`), which a holder of `accounts.view_user` reads; the request
+  id joins a row to its events and log lines.
+
+**REST access writes that take no body refuse one.**
+- *Who is affected:* a script or agent that sends a body (JSON, form-encoded or multipart) with the
+  membership or permission
+  `PUT` / `DELETE` under `/smallstack/api/access/` (`users/{user}/groups/{group}/`,
+  `groups/{group}/permissions/{perm}/`, `users/{user}/permissions/{perm}/`).
+- Through v0.39.0 the body was ignored, so a key the endpoint doesn't have (an expiry, a reason)
+  answered 200 as if applied. A non-empty body, JSON or form, is now a 400 naming its keys, and
+  nothing changes.
+- *Migration:* send no body, `{}`, or a form with no fields (an empty `FormData` is fine). The other REST writes are unchanged: CRUD writes still answer
+  2xx naming what they didn't take under `ignored`, and the group create and patch refuse an unknown
+  key.
+
+**The dashboards stylesheet is three sheets, and edit mode's data is fetched.**
+- *Who is affected:* a project template that links `dashboards/css/dashboards.css` to draw
+  the dashboards app's own pages or classes (a copy of the index, a metric or report page, a
+  goals or playlist view, the builder); a project that overrides `dashboards/dashboard.html`;
+  and code or tests that read `#dash-editor-data` from a dashboard page or
+  `response.context["editor"]`.
+- `dashboards.css` now holds only what a viewed dashboard draws (it was 195 KB,
+  render-blocking on `/smallstack/`, and 97% of it unused there: page-experience PX-4). The
+  other pages' rules moved to `dashboards-pages.css`, and the component builder's, edit mode's
+  and the Add card dialog's to `dashboards-editor.css`. Every SmallStack template links what it
+  uses, and `{% dashboards_assets %}` brings both of the first two.
+- The dashboard page no longer writes edit mode's data into the page (18 KB of JSON on every
+  view). `dashboard.js` fetches it from `dashboards/d/<slug>/editor/` (`dashboards_editor`;
+  editors only, a 403 for anyone else) when arranging first opens, and `#dash-page` carries
+  `data-editor-url` and `data-layout-version` instead. Its cards' requests start after the first
+  paint (`hx-trigger="dash-start, …"`, which `dashboard.js` fires), not at load. And it leaves
+  out Django admin's `forms.css` (base.html's new `{% block admin_forms_css %}`): a viewed
+  dashboard draws no form, and the card editor loads it back in its place (`EDITOR_MEDIA["base_css"]`).
+- *Migration:* add the pages sheet after the first link wherever your templates link
+  `dashboards.css` for anything but a dashboard's cards, and the editor sheet, between the two,
+  where they draw the builder or the app's forms:
+
+  ```django
+  <link rel="stylesheet" href="{% static 'dashboards/css/dashboards.css' %}">
+  {# the builder, or the app's form pieces (.mb-field, .df-choice): #}
+  <link rel="stylesheet" href="{% static 'dashboards/css/dashboards-editor.css' %}">
+  <link rel="stylesheet" href="{% static 'dashboards/css/dashboards-pages.css' %}">
+  ```
+
+  An overridden `dashboard.html` takes the new `#dash-page` attributes and the cells'
+  `hx-trigger` from the shipped one (or it keeps the old behaviour and the old cost: a page
+  without `data-editor-url` has no edit mode). Read the editor's data in a test with
+  `client.get(reverse("dashboards_editor", kwargs={"slug": slug})).json()`.
+
+**A project with its own copy of `SQLITE_OPTIONS` adds the connection class.**
+- *Who is affected:* a project whose `DATABASES["default"]["OPTIONS"]` is its own dict (copied from
+  an older `base.py`, or written in `production.py`) rather than `base.SQLITE_OPTIONS`. A project that
+  uses `SQLITE_OPTIONS` as shipped gets the fix with the merge and does nothing.
+- On a brand-new database file, the first connection's `PRAGMA journal_mode=WAL` and the log
+  writer thread's connection can refuse each other, so `make setup` (the first `migrate`) failed
+  now and then with "database is locked" (OPS48). `SQLITE_OPTIONS` now sets
+  `"factory": SQLiteConnection`, which retries only that one-time switch, within the same 5-second
+  budget as `timeout`. Without it the race stays.
+- *Migration:* merge `config/settings/_sqlite.py`, then add the import and the key to your options:
+
+  ```python
+  from config.settings._sqlite import SQLiteConnection  # in config/settings/*.py: from ._sqlite import ...
+
+  DATABASES = {
+      "default": {
+          "ENGINE": "django.db.backends.sqlite3",
+          "NAME": DATABASE_PATH,
+          "OPTIONS": {
+              # ...your transaction_mode, timeout and init_command as before...
+              "factory": SQLiteConnection,
+          },
+      }
+  }
+  ```
+
+  Postgres and other databases: nothing to do (the key is SQLite's).
+
+---
+
 ## v0.39.0 — stale approvals, row versions, API rate limits, migration_doctor, gunicorn workers
 
 The CHANGELOG's *Upgrading from 0.38.2* says the same in brief.

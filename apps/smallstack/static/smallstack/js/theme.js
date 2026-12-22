@@ -998,6 +998,44 @@
         });
     });
 
+    // --- Tab bars ---
+    // A .tab-bar scrolls sideways when its tabs don't fit (a phone). On load the
+    // active tab is scrolled into view (the bar only, not the page), a link tab
+    // is marked aria-current, and each edge with more tabs past it gets a class
+    // the CSS fades it with, so the bar shows that it scrolls (G2-2).
+    function initTabBars() {
+        document.querySelectorAll('.tab-bar').forEach(function(bar) {
+            if (bar.dataset.tabBar) return;
+            bar.dataset.tabBar = '1';
+            var active = bar.querySelector('.tab-btn.active');
+            if (active && active.tagName === 'A' && !active.hasAttribute('aria-current')) {
+                active.setAttribute('aria-current', 'page');
+            }
+            function edges() {
+                var more = bar.scrollWidth - bar.clientWidth;
+                bar.classList.toggle('is-more-start', more > 1 && bar.scrollLeft > 1);
+                bar.classList.toggle('is-more-end', more > 1 && bar.scrollLeft < more - 1);
+            }
+            // A tab wholly in the bar's view, clear of the faded edge (2rem) too: the
+            // active one on load, and whichever takes the keyboard focus, which the
+            // browser leaves under the fade as long as a pixel of it shows (G4-3).
+            function reveal(tab) {
+                if (!tab || bar.scrollWidth <= bar.clientWidth) return;
+                var box = bar.getBoundingClientRect(), r = tab.getBoundingClientRect(), room = 32;
+                if (r.right > box.right - room) bar.scrollLeft += r.right - box.right + room;
+                else if (r.left < box.left + room) bar.scrollLeft -= box.left - r.left + room;
+            }
+            reveal(active);
+            edges();
+            bar.addEventListener('scroll', edges, { passive: true });
+            bar.addEventListener('focusin', function(ev) {
+                var tab = ev.target.closest && ev.target.closest('.tab-btn');
+                if (tab && bar.contains(tab)) reveal(tab);
+            });
+            window.addEventListener('resize', edges);
+        });
+    }
+
     // ============================================
     // Initialize Everything
     // ============================================
@@ -1011,10 +1049,12 @@
         initTopbarNav();
         initMessages();
         initSteppers();
+        initTabBars();
 
-        // Re-initialize message dismissal after htmx swaps new content
+        // Re-initialize message dismissal (and any new tab bar) after htmx swaps new content
         document.addEventListener('htmx:afterSettle', function() {
             initMessages();
+            initTabBars();
         });
     }
 

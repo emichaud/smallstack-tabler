@@ -109,8 +109,13 @@
         if (!body || !url || !window.htmx) return;
         if (slice) url.searchParams.set("narrow", slice.narrow); else url.searchParams.delete("narrow");
         var next = url.pathname + url.search;
-        if (body.hasAttribute("hx-get")) body.setAttribute("hx-get", next);   // refreshes and period changes keep it
-        else cell.setAttribute("data-cell-url", next);
+        if (body.hasAttribute("hx-get")) {
+            body.setAttribute("hx-get", next);   // refreshes and period changes keep it
+            // htmx keeps the URL a body had when it was processed: process it again, or
+            // Refresh and the auto-refresh ask for the old slice and the guard below
+            // drops the answer, leaving the card as of the click (G6-1).
+            window.htmx.process(body);
+        } else cell.setAttribute("data-cell-url", next);
         if (slice) cell.dataset.sliceLabel = slice.label || ""; else delete cell.dataset.sliceLabel;
         chip(cell, slice);
         window.htmx.ajax("GET", next, { target: body, swap: "innerHTML" });
@@ -227,6 +232,21 @@
         if (!cell || cell.querySelector(".dash-slice")) return;
         var ch = CHANNELS[cell.getAttribute("data-listen")];
         if (ch && ch.last) redraw(cell, ch.last);
+    });
+
+    // The latest slice wins (G5-1). A listener's own request (its first load, a
+    // period switch, a refresh tick) can still be on its way when a slice redraws
+    // it; landing after, it put every row under "Showing <slice>". Its ?narrow=
+    // isn't the one the card asks for now, so it is dropped: the redraw has it.
+    document.addEventListener("htmx:beforeSwap", function (ev) {
+        var body = ev.detail && ev.detail.target;
+        var cell = body && body.matches && body.matches(".dash-cell-body") && body.closest(".dash-cell[data-listen]");
+        var asked = ev.detail.pathInfo && ev.detail.pathInfo.requestPath;
+        var now = cell && asked && cellUrl(cell, body);
+        if (!now) return;
+        if (new URL(asked, location.href).searchParams.get("narrow") !== now.searchParams.get("narrow")) {
+            ev.detail.shouldSwap = false;
+        }
     });
 
     window.SmallStackDashboards = window.SmallStackDashboards || {};

@@ -137,12 +137,14 @@ def _check_role_unique(name: str, roles: Iterable[str]) -> None:
 def _check_name_unique(name: str) -> None:
     """Two declarations whose names differ only by case or spacing would be
     two groups to the sync but one to anyone reading them (G9-3)."""
-    from .services import group_name_key
+    from .services import group_name_match
 
-    key = group_name_key(name)
     for other in _groups:
-        if other != name and group_name_key(other) == key:
-            raise ValueError(f"Group {name!r} differs from the declared group {other!r} only by case or spacing.")
+        if other != name and group_name_match(name, other):
+            raise ValueError(
+                f"Group {name!r} differs from the declared group {other!r} only by case, spacing or look-alike "
+                "letters of another alphabet."
+            )
 
 
 def register_group(
@@ -264,6 +266,16 @@ def sync_groups(*, source: str = "migrate") -> dict[str, Any]:
     for a person to settle (``access.E001``, which stops ``migrate`` first), so
     the declared group keeps the role it had and the clash is logged and listed
     under ``role_clashes``. Neither aborts the sync.
+
+    A declared name no group carries exactly is adopted from the one group that
+    differs only by case or spacing (renamed to the declared spelling). When
+    several match equally well (G1-3), none is adopted: the declaration is
+    skipped, logged, listed under ``ambiguous`` and reported by ``access.W003``
+    until a person renames all but the one it means. A group that only looks
+    like the declared name (other letters drawn alike) is never adopted, and the
+    declared group isn't made beside it either (the names would collide; G3-1):
+    the declaration is skipped, logged, listed under ``lookalike`` and reported
+    by ``access.W004`` until a person renames one.
     """
     from .context import acting_as
     from .models import ManagedGroup
@@ -276,12 +288,17 @@ def sync_groups(*, source: str = "migrate") -> dict[str, Any]:
         "released_roles": {},
         "role_clashes": {},
         "adopted": [],
+        "ambiguous": {},
+        "lookalike": {},
     }
     for name in summary["unmatched_overlays"]:
         logger.warning("access: map_directory_role(%r, …) names a group no declaration matches", name)
     with acting_as(None, source):
         for spec in declared_groups():
             group, created = _declared_group(spec.name)
+            if group is None:
+                _report_unadopted(spec.name, summary)
+                continue
             managed, new_row = ManagedGroup.objects.get_or_create(group=group)
             adopted_role = None
             if not created and (new_row or managed.source == ManagedGroup.Source.PAGE):
@@ -317,23 +334,52 @@ def sync_groups(*, source: str = "migrate") -> dict[str, Any]:
     return summary
 
 
-def _declared_group(name: str) -> tuple[Group, bool]:
-    """The group a declaration names: by exact name, else one whose name
-    differs only by case or spacing (renamed to the declared spelling, so two
-    groups never differ only by case; G9-3), else a new one."""
-    from .services import group_name_key
+#: The order a declaration prefers the groups its name matches (G1-3).
+_MATCH_TIERS = ("exact", "case", "lookalike")
 
-    group = Group.objects.filter(name=name).first()
-    if group is not None:
-        return group, False
-    key = group_name_key(name)
-    lookalike = next((g for g in Group.objects.only("pk", "name") if group_name_key(g.name) == key), None)
-    if lookalike is not None:
-        logger.warning("access: group %r is renamed %r to match its declaration", lookalike.name, name)
-        lookalike.name = name
-        lookalike.save(update_fields=["name"])
-        return lookalike, False
-    return Group.objects.create(name=name), True
+
+def declared_group_candidates(name: str) -> tuple[str, list[Group]]:
+    """The existing groups a declaration named ``name`` would take: those of
+    the best way any matches (an exact name, else ones differing only by case
+    or spacing, else look-alikes; G1-3), and that way. More than one group at
+    that tier is ambiguous: :func:`sync_groups` adopts none of them and
+    ``access.W003`` reports it. ``("", [])`` when nothing matches."""
+    from .services import group_name_match
+
+    exact = Group.objects.filter(name=name).first()
+    if exact is not None:
+        return "exact", [exact]
+    found: dict[str, list[Group]] = {}
+    for group in Group.objects.only("pk", "name").order_by("pk"):
+        how = group_name_match(name, group.name)
+        if how:
+            found.setdefault(how, []).append(group)
+    for how in _MATCH_TIERS:
+        if found.get(how):
+            return how, found[how]
+    return "", []
+
+
+def _declared_group(name: str) -> tuple[Group | None, bool]:
+    """The group a declaration names: by exact name, else the one whose name
+    differs only by case or spacing (renamed to the declared spelling, so two
+    groups never differ only by those; G9-3), else a new one. ``(None, False)``
+    when several groups match equally well (G1-3), or when the only matches
+    look like the name in other letters (G3-1): adopting one would rename a
+    group someone else named and give its members the declared permissions,
+    and making the declared group beside it would break the name rule, so
+    which it should be is a person's call."""
+    how, candidates = declared_group_candidates(name)
+    if len(candidates) > 1 or how == "lookalike":
+        return None, False
+    if not candidates:
+        return Group.objects.create(name=name), True
+    group = candidates[0]
+    if how != "exact":
+        logger.warning("access: group %r is renamed %r to match its declaration", group.name, name)
+        group.name = name
+        group.save(update_fields=["name"])
+    return group, False
 
 
 def _adopt(group: Group, managed: Any, summary: dict[str, Any]) -> tuple[str, bool]:
@@ -353,6 +399,36 @@ def _adopt(group: Group, managed: Any, summary: dict[str, Any]) -> tuple[str, bo
         "" if members == 1 else "s",
     )
     return managed.directory_role or "", managed.grants_staff
+
+
+def _report_unadopted(name: str, summary: dict[str, Any]) -> None:
+    """A declaration the sync skipped. Existing groups that only look like it
+    (G3-1): logged and listed under ``lookalike``; ``access.W004`` says it again
+    on ``migrate`` and ``check`` until a person renames one. Several that match
+    it equally well (G1-3): logged and listed under ``ambiguous``;
+    ``access.W003`` says it again until a person renames all but one."""
+    how, candidates = declared_group_candidates(name)
+    names = [g.name for g in candidates]
+    if how == "lookalike":
+        summary["lookalike"][name] = names
+        logger.warning(
+            "access: group %r is declared, but existing group%s %s only look%s like it (other letters drawn "
+            "alike); none was adopted and the declared group was not made. Rename one of them (access.W004)",
+            name,
+            "s" if len(names) > 1 else "",
+            ", ".join(repr(n) for n in names),
+            "" if len(names) > 1 else "s",
+        )
+        return
+    summary["ambiguous"][name] = names
+    logger.warning(
+        "access: group %r is declared, but %d existing groups match it (%s): %s; none was adopted. "
+        "Rename all but the one it means (access.W003)",
+        name,
+        len(names),
+        "ignoring case",
+        ", ".join(repr(n) for n in names),
+    )
 
 
 def _record_adopted_role(group: Group, before: tuple[str, bool], managed: Any) -> None:

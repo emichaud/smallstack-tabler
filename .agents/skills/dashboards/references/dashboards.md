@@ -178,7 +178,8 @@ while its owner keeps editing it (`can_edit` unchanged; `can_view` and
 The header's **⋯ → Share** opens `d/<slug>/share/` (the dialog, in the stat modal:
 everyone on/off, find and add people, remove); `boards.set_sharing(dashboard,
 actor=, everyone=, add=, remove=)` is the service (a `notify()` bell with the link
-for each person added), `dashboard.sharing` is what REST reads, and the
+for each person added), `dashboard.sharing` is what REST reads (read-only: a
+`PATCH` carrying it answers 200 with `"ignored": ["sharing"]` and changes nothing), and the
 `dashboard_share` MCP tool reports or sets it. A viewer reads the cards as the
 owner does: a card over the owner's personal metric still draws, and its rows
 open by the card's place (`d/<slug>/cards/<id>/rows/`, access = the dashboard's)
@@ -236,8 +237,24 @@ beside the title, only when filled in; the `description` stays the visible subti
 12-column grid (gridstack.js, vendored); `w` 1–12, `h` 1–12 rows of 70px;
 `x + w ≤ 12`. `id`, `w`, `h`, `x`, `y` may be omitted (the size from the type's
 default; a cell with neither `x` nor `y` goes after the cards so far). Cells may not overlap. `use_period: false` pins a cell to all-time regardless of the
-period bar. Cells load lazily over htmx (`hx-trigger="load[, every Ns]"`), so
-one slow card doesn't block the page and `refresh_seconds` is free.
+period bar. Cells load lazily over htmx (`hx-trigger="dash-start, dash-refresh[, every Ns]"`),
+so one slow card doesn't block the page and `refresh_seconds` is free. `dashboard.js`
+fires `dash-start` once the page has painted; a script that puts a card's body in the
+page itself (a clone, a redraw) starts it with `SmallStackDashboards.startCell(body)`,
+since `htmx.process` alone leaves it waiting. (An embed, `{% dashboard %}`, still loads
+on `load`.)
+
+**Arranging on a phone.** The grid is one column while the grid itself is narrower
+than 700 px (gridstack's `columnOpts` breakpoint measures the grid, not the window, so
+the sidebar counts): a phone, and also a tablet with the sidebar open (an 820 px
+window leaves the grid about 530 px), while a 768 px window, where the sidebar is
+collapsed, has 12 columns. In one column the grid is a list, and its places there
+aren't the layout's.
+So in one column Edit layout adds and removes cards but doesn't move or resize them
+(a note says so in place of the drag hint), and Save layout and Add card send each
+card's 12-column place: as stored, or as last moved while the grid had 12 columns.
+Widened back to 12 columns, the cards return to those places, a removal made in one
+column included. A save from a phone never squeezes the desktop layout.
 
 ### Card types
 
@@ -364,7 +381,7 @@ wins). `dashboard_snapshot` and `GET dashboards/api/boards/<slug>/values/` carry
 (`boards.board_links`): per channel, its senders (`id`, `name`, `column`, `also`?) and
 listeners (`id`, `name`, `map`?), so an agent reads back who is wired to whom.
 
-A channel with only one end on the dashboard (published and never heard, or heard and never published) is saved, and named in `warnings` on `dashboard_add_card`, `dashboard_update_card`, `dashboard_snapshot` and `GET dashboards/api/boards/<slug>/values/`: a typo in a channel name otherwise breaks the click with no sign. The warnings name only cards the caller may read (`boards.board_warnings`): a card whose data they can't open still counts as an end, but its title and channel aren't said.
+A channel with only one end on the dashboard (published and never heard, or heard and never published) is saved, and named in `warnings` on `dashboard_add_card`, `dashboard_update_card`, `dashboard_snapshot` and `GET dashboards/api/boards/<slug>/values/`: a typo in a channel name otherwise breaks the click with no sign. The warnings name only cards the caller may read (`boards.board_warnings`): a card whose data they can't open still counts as an end, but its title and channel aren't said. So is a listener whose data has no column for what it's sent, after its `listen.map` (`components.mismatch_warnings`: a pie over users sending `is_staff` to a card over requests), or that no slice can narrow (a rate, a metric entered by hand): saved, but the click would only say "Can't show this card".
 
 ```json
 [{"id": "by", "type": "pie", "dataset": "smallstack_requests", "agg": "count", "options": {"dimension": "method", "publish": "verb"}},
@@ -455,7 +472,8 @@ A channel with only one end on the dashboard (published and never heard, or hear
   back brings it back. In
   the Edit card dialog, the dashboard's own cards are the ones that count. While
   arranging, the dashboard lists every channel with only one end on it
-  (`components.link_gaps`, the data behind `link_warnings`).
+  (`components.link_gaps`, the data behind `link_warnings`), and every listener
+  whose data can't take what it's sent (`components.link_mismatches`).
 - **Your own card type** publishes and listens for free if its clickable things
   are rows links built with `rows_url(ctx, narrow=…)`, and its numbers come
   from `ctx.metric` (already narrowed). `ctx.narrow` is the slice, if you need it.
@@ -477,7 +495,7 @@ Ranked and Table) can design that modal:
   an optional `label` and a `format`: number, compact, decimal, percent, currency,
   duration, date, datetime or yesno.
 - **Rows:** `sort` is a column, with `-` for descending; `limit` is 1–500 rows shown.
-- **Export:** the CSV uses the same columns and formats, up to 10,000 rows.
+- **Export:** the CSV uses the same columns and formats, up to 10,000 rows (`metrics.EXPORT_LIMIT`). A file cut there says so: its name ends `-first-10000` and the response carries `X-Rows-Truncated: 10000`.
 - **Without a design**, the modal shows the dataset's first six columns, as stored.
 - **In the modal:**
   - Headers are sort links (`?order=col` / `-col`, validated, overriding the design's
@@ -834,11 +852,27 @@ something the viewer may not open:
 | `{% report_values "slug" as r %}` | `reports.present_report`: `columns`, `rows` (`cells`, `delta`, `span`), `lede` |
 | `{% dashboard_values "slug" period= as b %}` | `boards.board_values`: every card evaluated |
 
-`{% dashboards_assets %}` writes the stylesheet and scripts such markup needs
-(`dashboards.css`, every card type's media, the `data-about` hover script); the
-whole-piece tags bring their own. Use the classes the pages use (`.rp-value
-.rp-value--<state>`, `.ix-compare`, `.gl-pill`) and theme variables, never colours of
-your own.
+`{% dashboards_assets %}` writes the stylesheets and scripts such markup needs
+(`dashboards.css` and `dashboards-pages.css`, every card type's media, the `data-about`
+hover script); the whole-piece tags bring their own. Use the classes the pages use
+(`.rp-value .rp-value--<state>`, `.ix-compare`, `.gl-pill`) and theme variables, never
+colours of your own.
+
+**The app's three stylesheets** (`static/dashboards/css/`). A rule goes where the markup
+it styles is drawn:
+
+| Sheet | What it styles | Who links it |
+|---|---|---|
+| `dashboards.css` | a viewed dashboard: grid, cards, card menu, period bar, link badges, the rows modal, the wall screen, `{% dashboard %}` / `{% card %}` | every dashboards page; the dashboard page links only this one (it is render-blocking on `/smallstack/`) |
+| `dashboards-pages.css` | the other pages: index, metrics, reports, goals, playlists, settings, lists, confirmations | each of those pages, after `dashboards.css` (and after `dashboards-editor.css` where a page links that too) |
+| `dashboards-editor.css` | the component builder and the form pieces it shares with the app's forms (`.mb-field`, `.df-choice`), edit mode (`.dash-editing`), the Add card dialog | the builder and form pages, between the other two; on a dashboard, `dashboard.js` loads it with the card editor's files (`EDITOR_MEDIA`) when arranging or Edit card first opens |
+
+`test_dashboards_css_split.py` fails on a rule in the other two sheets that styles only
+markup the dashboard page draws. Edit mode's data (`DashboardPageView.editor`) isn't in
+the page either: `dashboard.js` fetches it from `dashboards/d/<slug>/editor/` (editors
+only; anyone else gets a 403) when arranging first opens, and the page leaves out Django admin's
+`forms.css` (`{% block admin_forms_css %}`), which the editor loads back right after
+`admin/css/base.css` (`EDITOR_MEDIA["base_css"]`).
 
 `/starter/dashboard/` (`apps/showcase/templates/showcase/starter/dashboard.html`) is a working page using every
 tag, and drawing the same numbers in markup of its own with the data tags.
@@ -904,7 +938,7 @@ The evaluation tools are custom:
 | `card_preview` | `POST dashboards/api/card-preview/` | dry-run an unsaved card: draw it and list every problem |
 | `metric_usage` | — | where a metric is used, before an edit or delete |
 | `goal_list_add_goal` | — | append one goal to a section of a goal list |
-| `dashboard_share` (`everyone`, `add`/`remove` usernames; nothing = report) | `GET /smallstack/api/dashboards/boards/<pk>/` reads `sharing` | who may open a personal dashboard; its owner still edits it |
+| `dashboard_share` (`everyone`, `add`/`remove` usernames; nothing = report) | `GET /smallstack/api/dashboards/boards/<pk>/` reads `sharing` (read-only: a write names it under `ignored`) | who may open a personal dashboard; its owner still edits it |
 | `dashboard_snapshot` | `GET dashboards/api/boards/<slug>/values/` | every card, to check your work (stores nothing). Each cell: placement, `type`, `title`, `options`, its source (`metric`, or an inline card's `dataset`, `filter_tree`, `agg`, `measure`, `period_field`; `component` + `name` for a placed saved card), and what it shows: `result` (a one-number card), `groups` (`[{label, value, display, state, other}]`, a split or a bar, pie or ranked chart, + `dimension`, `total`; a pie adds `percent`), `series` (a trend's buckets: `{label, lo, hi, value, display, state, partial}` + `grain`), `columns` + `rows` + `total` + `pages` (a table's first page, as shown), `events` (a calendar card's window: `mode`, `start`, `end`, `total`, each event as `calendar_events` gives it), `goals`, `markdown`; `problems` on a card stored before a rule tightened (fix it with `dashboard_update_card`); or `restricted` / `error`. A card over data the reader can't open gives only placement, type, title and source name with `restricted: true`, here and in `get_dashboard` and list rows, as on the page. A card type of your own adds its data through `ComponentType.values` (`card-types.md`) |
 | `dashboard_set_picture` (base64, or `remove`) | `POST`/`DELETE dashboards/api/boards/<slug>/picture/` (multipart `image`, `alt`) | the dashboard's picture. The JSON CRUD can't carry a file, so `cover_image` is read-only there (its URL) and left out of the MCP write schema. A session caller sends `X-CSRFToken` |
 | `report_values` | `GET dashboards/api/reports/<slug>/values/` | a report's matrix |
@@ -1046,7 +1080,7 @@ surface importing another, or a private name imported from another app fails the
 | `…/mine/` | **My dashboards**: the personal ones you own plus the shared ones you made (`Dashboard.objects.mine(user)`, which reads `created_by`; `owner` is blank once a row is shared). Newest change first, each with its "needs attention" line. In the sidebar beside Dashboards |
 | `…/d/<slug>/` | a dashboard — controls in the page header, the period bar above the cards, each card's ⋯ menu, **Edit layout** (drag/resize, Add card, Remove, Save) |
 | `…/d/<slug>/cards/<id>/edit/` | **Edit card**: the component builder for one card, as a fragment for the dashboard's dialog (`DashboardCardEditView`) |
-| `…/d/<slug>/cards/<id>/export/` (`?period=`) | **Download data**: one card's values as CSV (`DashboardCardExportView` → `boards.board_values` → `exports.card_table`), the same values `dashboard_snapshot` gives; a table's goes to its rows CSV. **Download rows** is `…/cards/<id>/rows/?format=csv` |
+| `…/d/<slug>/cards/<id>/export/` (`?period=`) | **Download data**: one card's values as CSV (`DashboardCardExportView` → `boards.board_values` → `exports.card_table`), the same values `dashboard_snapshot` gives; a table's goes to its rows CSV. **Download rows** is `…/cards/<id>/rows/?format=csv`. A viewer who may open the dashboard but not read the card (its type's `visible_to`, or its data's access tier) is offered neither, and both answer 403 |
 | `…/d/<slug>/cards/<id>/copy/` (POST, `metric=1`) | **Make a unique copy** / **Give it its own metric**: one card becomes the dashboard's own (`DashboardCardCopyView` → `boards.make_card_unique`) |
 | `…/d/<slug>/cards/` (`?order=`), `…/cards/<id>/value/` | the settings page's cards table and one row's lazy value (`boards.board_cards`, `boards.cell_value`). It swaps only itself, so a form with unsaved edits is safe; sorting never moves a card |
 | `…/m/<key>/` | a metric — value, filter reading + JSON, the rows, where it's used |
@@ -1080,11 +1114,11 @@ anywhere without the rest:
   header**, in one row: how fresh the cards are (Refresh is the ↻ icon beside the
   time, `#dash-refresh`), then **Edit layout** (`#dash-edit`, the one primary
   button) and a **⋯ menu** (`<details data-dash-more>`, `.dash-header-menu`) with
-  what comes up less often: Settings, Saved cards, Share…, Duplicate…, then Reset
-  to default… and Archive…/Restore. It is a disclosure, so it opens without
-  JavaScript; `dashboard.js` (`headerMenu`) closes it on Escape, a click outside
-  or a chosen entry. A viewer, who can only copy, gets a **Duplicate** button
-  instead of a menu of one. `admin_home.html` passes `system_links=True` to add
+  what comes up less often: Settings, Saved cards, Share…, Wall screen (`?kiosk=1`),
+  Duplicate…, then Reset to default… and Archive…/Restore. It is a disclosure, so it
+  opens without JavaScript; `dashboard.js` (`headerMenu`) closes it on Escape, a click
+  outside or a chosen entry. A viewer's menu holds Wall screen and Duplicate… only.
+  `admin_home.html` passes `system_links=True` to add
   All dashboards and Docs to the menu.
   `dashboard.js` finds each by id, so a page of your own can include them wherever
   its header is. Only the period bar stays above the cards, because it changes what

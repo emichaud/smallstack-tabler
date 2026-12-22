@@ -174,6 +174,13 @@ if TELEMETRY_LOG_CAPTURE_ENABLED:  # noqa: F405
     for logger_config in LOGGING["loggers"].values():
         logger_config["handlers"].append("db")
 
+# runserver's request lines ("GET /path/ 404"). Without an entry of its own,
+# django.server propagates to the django logger, whose console handler already
+# redacts them (one-time tokens, the access API's user and group; C4-7), but
+# whose db handler also captured a 4xx/5xx line that django.request has
+# captured already. Console only (G3-5).
+LOGGING["loggers"]["django.server"] = {"handlers": ["console"], "level": "INFO", "propagate": False}
+
 # Auto-allow localhost CORS in development when no explicit origins are set
 if not CORS_ALLOWED_ORIGINS:  # noqa: F405
     CORS_ALLOWED_ORIGIN_REGEXES = [r"^http://localhost:\d+$", r"^http://127\.0\.0\.1:\d+$"]

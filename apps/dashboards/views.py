@@ -112,6 +112,7 @@ from .components import (
     idle_senders,
     is_inline,
     link_gaps,
+    link_mismatches,
     widget_choices,
     widget_refused,
 )
@@ -161,6 +162,7 @@ from .models import (
     Dashboard,
     GoalList,
     Metric,
+    MetricEntry,
     OwnedModel,
     Playlist,
     Report,
@@ -762,9 +764,17 @@ class DashboardPageView(LoginRequiredMixin, TemplateView):
             }
         )
         if can_edit:
-            context["editor"] = self.editor(dashboard, user)
+            # What edit mode offers (self.editor) isn't written into the page: dashboard.js
+            # fetches it from here when arranging or Add card first opens (PX-4: 18 KB of
+            # JSON on every view). The page keeps the layout's version as it was drawn,
+            # which the save sends back (V3-1).
+            context["editor_url"] = reverse("dashboards_editor", kwargs={"slug": dashboard.slug})
+            context["layout_version"] = layout_version(dashboard.layout)
             # Said while arranging: a channel name with one end here is a broken click.
-            context["link_gaps"] = link_gaps(dashboard.layout, shown=readable_ids(dashboard, user))
+            shown = readable_ids(dashboard, user)
+            context["link_gaps"] = link_gaps(dashboard.layout, shown=shown)
+            # ...and so is a listener whose data has no column for what it's sent (T2-10).
+            context["link_mismatches"] = link_mismatches(dashboard.layout, shown=shown)
             # ...and the Links panel: every channel, who sends on it and who listens.
             context["links"] = board_links(dashboard, user).get("links", [])
         return context
@@ -811,6 +821,20 @@ class DashboardPageView(LoginRequiredMixin, TemplateView):
             # Cards that could send but don't yet: Listen to offers them, and switches them on.
             "idle_senders": idle_senders(dashboard.layout, shown=readable_ids(dashboard, user)),
         }
+
+
+class DashboardEditorView(LoginRequiredMixin, View):
+    """What edit mode offers on a dashboard page (``DashboardPageView.editor``),
+    as JSON, for someone who may edit it: ``dashboard.js`` fetches it when
+    arranging or Add card first opens, instead of the page carrying it on every
+    view (page-experience PX-4). Anyone else gets a 403 (404 for a dashboard
+    they can't see)."""
+
+    def get(self, request: HttpRequest, slug: str) -> JsonResponse:
+        dashboard = visible_or_404(Dashboard.objects.all(), request, slug=slug)
+        if not dashboard.can_edit(request.user):
+            return JsonResponse({"errors": ["You may not edit this dashboard."]}, status=403)
+        return JsonResponse(DashboardPageView.editor(dashboard, request.user))
 
 
 class AdminHomeView(DashboardPageView):
@@ -1285,12 +1309,18 @@ class MetricDetailView(LoginRequiredMixin, TemplateView):
             # 5.5, as it was typed, not the column's 5.5000.
             "editing_value": format(editing.value.normalize(), "f") if editing else "",
             "entry_date": editing.date if editing else site_today(),
+            # A refused correction comes back with what was typed (G5-3), held for
+            # one reading in the session, never read from the address: a link
+            # can't fill the form in for whoever opens it (G6-4).
+            "typed": typed_correction(request, metric, editing),
             "entry_max_date": site_today(),
         }
 
 
 class MetricEntrySaveView(LoginRequiredMixin, View):
-    """Save one value of a hand-entered metric, from its page. Same date = replace."""
+    """Save one value of a hand-entered metric, from its page. A new value for a
+    date that has one is refused and comes back as a correction of it (G1-5);
+    a correction replaces, checked against the version it was opened at."""
 
     def post(self, request: HttpRequest, key: str) -> HttpResponse:
         metric = _editable_manual_metric(request, key)
@@ -1299,9 +1329,88 @@ class MetricEntrySaveView(LoginRequiredMixin, View):
             for message in errors.values():
                 messages.error(request, message)
         elif day is not None and value is not None:
-            record_entry(metric, day, value, request.POST.get("note", "").strip(), by=request.user)
+            from django.db import transaction
+
+            from apps.smallstack import row_versions
+
+            with transaction.atomic():
+                # A correction (?edit=<date>) carries the entry's version: if an
+                # agent recorded a value for that date since, it isn't put back (G3-4).
+                # The version is the entry the form was opened on (``opened_date``),
+                # not the one at the date now posted: moving a value to another day
+                # is a correction too (G5-3).
+                opened = row_versions.posted(request)
+                if opened is not None:
+                    opened_day = parse_day(request.POST.get("opened_date", "")) or day
+                    entry = MetricEntry.objects.filter(metric=metric, date=opened_day).first()
+                    try:
+                        if entry is None:
+                            raise row_versions.VersionMismatch("")
+                        row_versions.check(entry, opened)
+                    except row_versions.VersionMismatch as exc:
+                        messages.error(request, row_versions.stale_message(request, exc))
+                        # Back to the correction as it is now, with what was typed kept.
+                        # The version first read, not the one now stored: a second
+                        # press of Save is refused again (G6-1).
+                        return _back_to_correction(request, metric, opened_day, opened)
+                    # Moved onto a date that already has a value: that value was never
+                    # shown on this form, so it isn't replaced unseen (G6-3). Correct
+                    # it from its own row, or pick another date.
+                    taken = MetricEntry.objects.filter(metric=metric, date=day).first() if day != opened_day else None
+                    if taken is not None:
+                        shown = format_value(taken.value, metric.format, metric.unit)
+                        messages.error(
+                            request,
+                            f"{day:%b} {day.day}, {day.year} already has a value ({shown}), which this form "
+                            "didn't show you. Nothing was saved. Correct that value from its own row, or pick "
+                            "another date.",
+                        )
+                        return _back_to_correction(request, metric, opened_day, opened)
+                else:
+                    # A new value for a date that already has one (G1-5): that value
+                    # may not be the one the page listed (an agent may have recorded
+                    # it since), so it isn't replaced unseen either. The form comes
+                    # back as a correction of it, with what was typed: Save there
+                    # replaces it, checked against the version shown now.
+                    taken = MetricEntry.objects.filter(metric=metric, date=day).first()
+                    if taken is not None:
+                        shown = format_value(taken.value, metric.format, metric.unit)
+                        messages.error(
+                            request,
+                            f"{day:%b} {day.day}, {day.year} already has a value ({shown}). Nothing was saved. "
+                            f"Your value is below as a change to it: Save change to replace {shown}, or Cancel.",
+                        )
+                        return _back_to_correction(request, metric, day, row_versions.version_of(taken))
+                record_entry(metric, day, value, request.POST.get("note", "").strip(), by=request.user)
             messages.success(request, f"Saved the value for {day:%b} {day.day}, {day.year}.")
         return redirect(metric.get_absolute_url())
+
+
+def _typed_key(metric: Metric) -> str:
+    return f"dashboards:typed:{metric.key}"
+
+
+def _back_to_correction(request: HttpRequest, metric: Metric, opened_day: date, opened: str) -> HttpResponse:
+    """A refused correction: back to the form opened on *opened_day*, with what
+    was typed (and the version first read) held in the session for that page
+    to show once (G6-4)."""
+    request.session[_typed_key(metric)] = {
+        "edit": opened_day.isoformat(),
+        "date": request.POST.get("date", ""),
+        "value": request.POST.get("value", ""),
+        "note": request.POST.get("note", ""),
+        "version": opened,
+    }
+    return redirect(f"{metric.get_absolute_url()}?{urlencode({'edit': opened_day.isoformat()})}#me-value")
+
+
+def typed_correction(request: HttpRequest, metric: Metric, editing: Optional[MetricEntry]) -> dict[str, str]:
+    """What a refused correction of *metric* had typed (``_back_to_correction``),
+    taken from the session: shown once, on the correction it was refused from."""
+    held = request.session.pop(_typed_key(metric), None)
+    if not isinstance(held, dict) or editing is None or held.get("edit") != editing.date.isoformat():
+        return {}
+    return {k: str(held[k]) for k in ("date", "value", "note", "version") if k in held}
 
 
 class MetricEntryDeleteView(LoginRequiredMixin, View):
@@ -1461,13 +1570,24 @@ class MetricRowsView(LoginRequiredMixin, View):
         order: str = "",
     ) -> HttpResponse:
         """The drill-down as CSV — the modal's columns, formats and sort, up to
-        ``metrics.EXPORT_LIMIT`` rows."""
+        ``metrics.EXPORT_LIMIT`` rows. A file cut there says so: ``-first-<n>``
+        in its name and an ``X-Rows-Truncated: <n>`` header."""
+        from . import metrics
+
+        cap = metrics.EXPORT_LIMIT
         try:
-            headers, rows = drill_csv(metric, request, period=period, extra_tree=narrow, spec=spec, order=order)
+            headers, rows = drill_csv(
+                metric, request, period=period, extra_tree=narrow, spec=spec, order=order, limit=cap + 1
+            )
         except (FilterTreeError, ValueError) as exc:
             return HttpResponse(str(exc), status=400)
+        cut = len(rows) > cap
         response = HttpResponse(content_type="text/csv")
-        response["Content-Disposition"] = f'attachment; filename="{metric.key or "card"}-rows.csv"'
+        name = f"{metric.key or 'card'}-rows" + (f"-first-{cap}" if cut else "")
+        response["Content-Disposition"] = f'attachment; filename="{name}.csv"'
+        if cut:
+            rows = rows[:cap]
+            response["X-Rows-Truncated"] = str(cap)
         writer = SafeCsvWriter(response)
         writer.writerow(headers)
         writer.writerows(rows)
@@ -1514,7 +1634,15 @@ class CellRowsView(MetricRowsView):
         source = cell_source(cell) if cell is not None else None
         if source is None:
             raise Http404
+        if not may_read(source, request.user):
+            raise PermissionDenied  # a card on a board they may open: refused as Download data is
         return self.rows(request, source)
+
+
+def _card_refused(cell: dict[str, Any], ct: Any, user: Any) -> bool:
+    """Whether *user*, who may open the dashboard, may not read this card: its
+    type's gate (an info card is staff only) or its data's access tier."""
+    return (ct is not None and ct.visible_to is not None and not ct.visible_to(user)) or cell_unreadable(cell, user)
 
 
 def _exports_data(cell: dict[str, Any], ct: Any, user: Any) -> bool:
@@ -1544,7 +1672,7 @@ def card_downloads(
     has none or the viewer can't read it. A table's data is its rows, so it
     gets the first only, pointing at them."""
     out = {"export_url": "", "rows_export_url": ""}
-    if not cell.get("id") or cell_unreadable(cell, user) or not _exports_data(cell, ct, user):
+    if not cell.get("id") or _card_refused(cell, ct, user) or not _exports_data(cell, ct, user):
         return out
     has_rows = ct.drillable and bool(cell.get("metric") or cell.get("dataset")) and cell.get("metric") not in rates
     if ct.shows_rows:
@@ -1570,6 +1698,8 @@ class DashboardCardExportView(LoginRequiredMixin, View):
             raise Http404
         period = requested_period(request, dashboard.default_period)
         ct = get_component_type(str(cell.get("type", "")))
+        if _card_refused(cell, ct, request.user):
+            raise PermissionDenied  # before a table's redirect, which carries its drill-down design
         if ct is not None and ct.shows_rows:
             return redirect(_rows_csv_url(slug, cell, period))
         entry = board_values(dashboard, request, period, only=cell_id)[0]

@@ -216,7 +216,10 @@ Each event goes to three places:
 - **The log**, under `apps.access.record`: WARNING for a grant (so it reaches
   `/smallstack/logs/` at its default level), INFO for a removal and for the
   `migrate` sync giving a declared group its declared permissions, with the
-  request id and the fields as structured extras.
+  request id and the fields as structured extras. The log viewer, the logger
+  REST API, `logs_search` / `logs_get` and the log dataset show `apps.access`
+  records only to a viewer who may read access (`accounts.view_user`), like
+  every other access read.
 - **The account's History** (`LogEntry`), when a person made the change.
 
 **Deactivating an account revokes its live API tokens and ends its sessions**
@@ -277,8 +280,9 @@ superuser's.
 
 **Groups themselves** (`services.create_group` / `rename_group` /
 `set_group_permission` / `delete_group`, what Django admin's group form did):
-a staff account holding `auth.add_group`, `auth.change_group` or
-`auth.delete_group` respectively (`services.group_refusal`), and to **give a
+a staff account holding `accounts.view_user` (the read bar: the group pages
+show members and grants, and REST and the CLI ask the same) and `auth.add_group`,
+`auth.change_group` or `auth.delete_group` respectively (`services.group_refusal`), and to **give a
 group a permission or take one off it**, the actor must hold it themselves —
 the same subset rule as adding a member, so nobody changes what a group grants
 beyond what they have (the picker only offers what the viewer holds; a
@@ -295,11 +299,34 @@ may mix Latin, Cyrillic, Greek or another script drawn alike
 with a Cyrillic *с* is refused, and so is *t3_с𝐲𝐫* with math-bold letters;
 *Ops Москва* is fine). Greek letters that look like no Latin one (μ, Ω, Δ, λ,
 π, Σ, ...) are symbols, so *μService* and *Ωmega* are fine; *Αdmins* with a
-Greek capital alpha is refused, and the message names the odd letter. Role keys a
+Greek capital alpha is refused, and the message names the odd letter. A name
+written wholly in one of those alphabets that reads as an existing one is the
+same name: `group_name_keys` reads each letter drawn like a Latin one as that
+letter (a hand-picked table of UTS #39's single-letter confusables for Cyrillic,
+Greek, Armenian, Cherokee and Coptic), so Cyrillic *сор* is refused beside
+*cop*, and Greek *ΤΑΧΙ* beside *taxi* ("looks like the existing group"); *мир*
+and *Москва* are fine. A name is taken when any of its keys matches another's:
+the casefolded form (so *ТОР* and *тор*, *ΝΑ* and *να* are one name, as any
+case variant is), the look-alike reading of the small letters, or of the
+capitals (*тор* is *ТОР*, which reads as *TOP*). `services.group_name_match(a, b)`
+says how two names match: `exact`, `case` or `lookalike`; `services.colliding_group_names()` lists
+existing groups that match each other (pairs made before a rule refused them). Not covered: one letter for two (*rn* / *m*), digits
+(*0* / *O*), and Latin's own lookalikes (*ı*). Role keys a
 page sets are unique ignoring case too, and `register_group` refuses a name or
 role key that differs from another declaration's only by case (a `ValueError`
 at import). A declaration naming a group that exists under another case or
-spacing adopts it and renames it to the declared spelling. A group
+spacing adopts it and renames it to the declared spelling, preferring the exact
+name (`registry.declared_group_candidates`). When several groups match equally
+well (*ops* and *OPS* made before names were unique ignoring case), none is
+adopted: the sync skips that declaration, logs it, lists it under `ambiguous`
+and `migrate` prints it, and `manage.py check` warns (`access.W003`) until all
+but the group it means are renamed. A group that only *looks like* the declared
+name (Cyrillic *тор2* beside a declared *TOP2*, Turkish *fıles* beside *files*)
+is never adopted, since that would give the declared permissions to whoever is
+in a group someone else named; the declared group isn't made beside it either
+(the names collide). The sync skips it, logs it, lists it under `lookalike`,
+`migrate` prints it, and `manage.py check` warns (`access.W004`) until one of
+the two is renamed. A group
 **declared in code** can't be renamed or deleted on the page (the sync would
 make it again; change `groups.py`), though its permissions can, shown as
 drift. Group names are unique ignoring case, at most 150 characters and
@@ -330,7 +357,9 @@ what the *Direct permissions* finding reports; use a group. The same writes
 exist over REST (`POST /smallstack/api/access/groups/`, `PATCH` / `DELETE
 …/groups/{group}/`, `PUT` / `DELETE …/groups/{group}/permissions/{perm}/`,
 `DELETE …/users/{user}/permissions/{perm}/`; an auth-level token, 403 for
-who's asking and 400 for what they sent) and from the shell (`access group
+who's asking and 400 for what they sent: a create takes only `name` and a `PATCH` only `name`,
+`directory_role` and `staff`, and any other key is refused, naming the ones taken, with nothing
+changed) and from the shell (`access group
 new|rename|rm|grant|revoke|role`, `access perm rm`; `--user` applies the actor's
 rules, without it a local command keeps only the group's own).
 
@@ -535,7 +564,9 @@ services.resolve_user("alice")         # username, email or id; LookupError on a
 ```
 
 **REST** (`/smallstack/api/access/`, tag *Access* in `/api/docs/`; reads need a
-staff account holding `accounts.view_user`, any token tier; 403 says so otherwise):
+staff account holding `accounts.view_user`, any token tier; 403 says so otherwise.
+Every write below needs `accounts.view_user` too, on top of what its row names:
+the pages that make them show the members and grants, and REST and the CLI ask the same):
 
 | | |
 |---|---|
@@ -543,18 +574,23 @@ staff account holding `accounts.view_user`, any token tier; 403 says so otherwis
 | `GET users/{user}/` | one account: groups (since, by whom), every permission with sources, changes |
 | `GET users/{user}/check/?perm=app.codename` | `has_perm` with the reasons |
 | `PUT` / `DELETE users/{user}/groups/{group}/` | add / remove; **auth-level token, a staff owner holding `accounts.view_user` and `accounts.change_user`** (and, to add, every permission the group grants); idempotent (`changed`) |
-| `DELETE users/{user}/permissions/{perm}/` | take a direct permission off (no PUT: grant through a group); auth-level token, `accounts.change_user`, only a superuser for a superuser's |
-| `POST groups/` | `{"name": …}` → 201; auth-level token, `auth.add_group`; 400 for an empty, taken (ignoring case), all-digit or over-150-character name |
-| `PATCH groups/{group}/` | `{"name": …}` renames (`auth.change_group`, not a declared group); `{"directory_role": "Blog.Editors", "staff": false}` marks it directory-managed (plus `accounts.change_user` and every permission the group grants), `""` makes it local (`accounts.change_user`); all or nothing |
-| `DELETE groups/{group}/` | `auth.delete_group`; not a declared group, nor a directory-managed one with members (make it local first) |
-| `PUT` / `DELETE groups/{group}/permissions/{perm}/` | grant / take away `app_label.codename`; `auth.change_group` and holding the permission; idempotent |
+| `DELETE users/{user}/permissions/{perm}/` | take a direct permission off (no PUT: grant through a group); auth-level token, `accounts.view_user` and `accounts.change_user`, only a superuser for a superuser's |
+| `POST groups/` | `{"name": …}` → 201; auth-level token, `accounts.view_user` and `auth.add_group`; 400 for an empty, taken (ignoring case and look-alike letters), all-digit or over-150-character name, or any key but `name` |
+| `PATCH groups/{group}/` | `{"name": …}` renames (`accounts.view_user` and `auth.change_group`, not a declared group); `{"directory_role": "Blog.Editors", "staff": false}` marks it directory-managed (plus `accounts.change_user` and every permission the group grants), `""` makes it local (`accounts.change_user`); all or nothing; any other key is a 400 |
+| `DELETE groups/{group}/` | `accounts.view_user` and `auth.delete_group`; not a declared group, nor a directory-managed one with members (make it local first) |
+| `PUT` / `DELETE groups/{group}/permissions/{perm}/` | grant / take away `app_label.codename`; `accounts.view_user`, `auth.change_group` and holding the permission; idempotent |
 | `GET groups/`, `GET groups/{group}/` | permissions, members, drift against the declaration |
+
+The membership and permission `PUT` / `DELETE` take no body: the path names everything, and a
+body with any key (`{"expires": …}`, or `expires=…` form-encoded or multipart) is a 400 naming it,
+with nothing changed. No body, `{}`, or a form with no fields (an empty multipart body, as
+`new FormData()` sends, or a bare `&`) is fine.
 | `GET findings/` | the review, with `worst` |
 | `GET events/?who=&kind=&limit=` | the change log |
 
 **MCP.** Three read tools, at any token tier as the REST reads, for staff
 callers holding `accounts.view_user` (hidden from, and refusing with
-`forbidden`, anyone else),
+`not_permitted`, anyone else),
 `access_explain_user`, `access_check_permission`, `access_findings`, and one write tool that only
 *proposes*: `access_request_membership(username, group, member, reason)` files
 an `access.membership` approval (`apps/access/approvals.py`). The request
@@ -598,8 +634,8 @@ that acts on an account should keep the same line: what it answers must not
 tell the caller more than the read tools would.
 
 **CLI.** `manage.py access` (or `sc access`): `explain <user> [--json]`,
-`check <user> <app.codename>` (exit 1 when not held), `grant` / `revoke <user>
-<group> [--user ACTOR] [--reason …]`, `groups`, `findings`. Without `--user` a
+`check <user> <app.codename>` (exit 1 when not held), `grant` /
+`revoke <user> <group> [--user ACTOR] [--reason …]`, `groups`, `findings`. Without `--user` a
 change is recorded from `cli` with no actor, a local administrator's shell
 change; with it, the named person must be staff holding `accounts.view_user`
 (refused before any account or group is looked up, so a refusal names none)

@@ -148,6 +148,18 @@ past login or staff, or that has none, behaves as before. Set
 `explorer_wider_than_view = True` on the ModelAdmin when Explorer is meant to
 reach further than the app's pages.
 
+**A ModelAdmin's own `get_queryset(request)` applies too.** When the ModelAdmin
+declares one, Explorer shows only the rows it keeps for that person, on the
+list, its filter choices, detail, edit, delete, bulk actions and Explorer's
+REST: Explorer never shows a row Django admin's changelist hides from the same
+account. `LogRecordAdmin` uses it to leave out the access events for a viewer
+without `accounts.view_user` (`LogRecord.objects.visible_to(user)`). The
+record counts on Explorer's cards (index, group and app pages) and the
+composability helpers (`get_group_context`, `get_app_context`,
+`get_model_context`, given `user=`) count and list the same rows. Pass
+`user=request.user` on a page: without it they list every model, and narrow
+such rows as for a signed-out viewer.
+
 **A ModelAdmin's own `has_*_permission` methods apply either way.** When the
 ModelAdmin declares one, Explorer asks it (fail closed: a method that raises
 refuses). `has_change_permission(request, obj)` and

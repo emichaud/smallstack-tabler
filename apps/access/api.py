@@ -26,6 +26,7 @@ checked and recorded the same way.
     GET    api/access/evidence/packs/[{id}/]      stored packs with their SHA-256 (&format=zip for the file)
     GET    api/access/reviews/cadence/            where the periodic review stands, and its schedule
 
+A group write refuses a key it doesn't take (400, naming the ones it does).
 ``{user}`` is a username, email or id; ``{group}`` a name or id. Reads need a
 staff account holding ``accounts.view_user`` (any token tier; superusers
 pass); the write needs an auth-level token *and*
@@ -152,6 +153,9 @@ def api_user_group(request: HttpRequest, user: str, group: str) -> ApiResult:
         return refused
     if not request.user.has_perm(services.CHANGE_MEMBERSHIP):
         return api_error(f"{services.CHANGE_MEMBERSHIP} is required to change membership.", 403)
+    unread = _body_refused(request)
+    if unread:
+        return unread
     try:
         target = services.resolve_user(user)
         grp = services.resolve_group(group, list_known=True)
@@ -172,6 +176,9 @@ def api_user_permission(request: HttpRequest, user: str, perm: str) -> ApiResult
     refused = _read_refusal(request)  # before any lookup: a 404 mustn't say what exists (G9-6)
     if refused:
         return refused
+    unread = _body_refused(request)
+    if unread:
+        return unread
     try:
         target = services.resolve_user(user)
     except LookupError as exc:
@@ -181,6 +188,67 @@ def api_user_permission(request: HttpRequest, user: str, perm: str) -> ApiResult
     except services.GroupRefused as exc:
         return api_error(str(exc), exc.status)
     return {"username": target.get_username(), "permission": perm, "held": False, "changed": changed}
+
+
+#: The keys each group write takes. Any other is refused (400, naming it), as
+#: the MCP tools refuse an unknown argument: a create carrying "permissions"
+#: answered 201 with a group that granted nothing, read as granted (T1-4).
+_CREATE_KEYS = ("name",)
+_PATCH_KEYS = ("name", "directory_role", "staff")
+
+
+def _unknown_keys(request: HttpRequest, accepted: tuple[str, ...]) -> JsonResponse | None:
+    """400 naming the body's keys outside ``accepted``, and the accepted ones."""
+    body = getattr(request, "json", None) or {}
+    unknown = sorted(k for k in body if k not in accepted) if isinstance(body, dict) else []
+    if not unknown:
+        return None
+    hint = (
+        " Grant a permission with PUT api/access/groups/{group}/permissions/{perm}/."
+        if "permissions" in unknown
+        else ""
+    )
+    return api_error(f"Unknown key(s) {unknown}; this write takes {list(accepted)}. Nothing was changed.{hint}", 400)
+
+
+def _body_refused(request: HttpRequest) -> JsonResponse | None:
+    """400 for a body on a write that takes none (membership and permission
+    PUT/DELETE: the path says it all), so a key such as ``{"expires": ...}``
+    isn't dropped silently and read as applied (G1-6, as T1-4 for group
+    writes). No body, or one with no keys (``{}``, an empty form), is fine. A form-encoded or
+    multipart body is refused too (G3-2): ``api_view`` leaves those to Django,
+    so ``request.json`` is unset for them."""
+    body = getattr(request, "json", None)
+    if body is None:
+        body = _form_body_keys(request)
+    if not body:
+        return None
+    keys = sorted(body) if isinstance(body, (dict, set)) else []
+    what = f"key(s) {keys}" if keys else "a body"
+    return api_error(f"This write takes no body (got {what}); the path names everything. Nothing was changed.", 400)
+
+
+def _form_body_keys(request: HttpRequest) -> set[str] | bool:
+    """The keys of a form-encoded or multipart body (``True`` when it can't
+    be read), or an empty set. A body that parses to no keys (an empty
+    multipart form, as ``new FormData()`` sends, or a bare ``&``) is empty,
+    like ``{}`` (G4-6). Django parses such a body into ``request.POST`` only
+    for POST, so these PUT and DELETE writes read it here."""
+    import io
+
+    from django.http import QueryDict
+    from django.http.multipartparser import MultiPartParser, MultiPartParserError
+
+    content_type = (request.content_type or "").lower()
+    if not content_type.startswith(("multipart/form-data", "application/x-www-form-urlencoded")) or not request.body:
+        return set()
+    try:
+        if content_type.startswith("multipart/"):
+            data, files = MultiPartParser(request.META, io.BytesIO(request.body), request.upload_handlers).parse()
+            return set(data) | set(files)
+        return set(QueryDict(request.body, encoding=request.encoding))
+    except (MultiPartParserError, ValueError):
+        return True
 
 
 def _posted_name(request: HttpRequest) -> str:
@@ -209,6 +277,9 @@ def _groups_create(request: HttpRequest) -> ApiResult:
     refused = _read_refusal(request)  # before any lookup: a 404 mustn't say what exists (G9-6)
     if refused:
         return refused
+    unknown = _unknown_keys(request, _CREATE_KEYS)
+    if unknown:
+        return unknown
     try:
         grp = services.create_group(_posted_name(request), actor=request.user, source="rest")
     except services.GroupRefused as exc:
@@ -265,6 +336,9 @@ def _group_write(request: HttpRequest, group: str) -> ApiResult:
             name = grp.name
             services.delete_group(grp, actor=request.user, source="rest")
             return {"group": name, "deleted": True}
+        unknown = _unknown_keys(request, _PATCH_KEYS)
+        if unknown:
+            return unknown
         if not ({"name", "directory_role", "staff"} & set(body)):
             return api_error("Send name, directory_role or staff.", 400)
         changed = False
@@ -315,6 +389,9 @@ def api_group_permission(request: HttpRequest, group: str, perm: str) -> ApiResu
     refused = _read_refusal(request)  # before any lookup: a 404 mustn't say what exists (G9-6)
     if refused:
         return refused
+    unread = _body_refused(request)
+    if unread:
+        return unread
     try:
         grp = services.resolve_group(group, list_known=True)
     except LookupError as exc:
@@ -583,7 +660,12 @@ _NAME_BODY = {
     "required": True,
     "content": {
         "application/json": {
-            "schema": {"type": "object", "properties": {"name": {"type": "string"}}, "required": ["name"]}
+            "schema": {
+                "type": "object",
+                "properties": {"name": {"type": "string"}},
+                "required": ["name"],
+                "additionalProperties": False,  # any other key: 400 (T1-4)
+            }
         }
     },
 }
@@ -657,6 +739,7 @@ register_api_path(
                         },
                         "staff": {"type": "boolean"},
                     },
+                    "additionalProperties": False,  # any other key: 400 (T1-4)
                 }
             }
         },

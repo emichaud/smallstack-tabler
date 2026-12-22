@@ -20,7 +20,44 @@
 
     let releaseTrap = null;
 
+    // The overlay's stylesheet (omnibar.css) isn't render-blocking: it loads once the
+    // page has, or when the overlay first opens if that's sooner, and the overlay shows
+    // once it's there (PX-4). A failed load is asked again on the next open.
+    let cssReady = null;
+    function loadCss() {
+      if (cssReady) return cssReady;
+      const href = overlay.dataset.css;
+      if (!href || document.querySelector('link[href="' + href + '"]')) return (cssReady = Promise.resolve());
+      cssReady = new Promise((done) => {
+        const link = document.createElement("link");
+        link.rel = "stylesheet";
+        link.href = href;
+        link.onload = done;
+        link.onerror = () => { link.remove(); cssReady = null; done(); };
+        document.head.appendChild(link);
+      });
+      return cssReady;
+    }
+    if (document.readyState === "complete") loadCss();
+    else window.addEventListener("load", loadCss);
+
+    // An open waiting for the sheet is a promise, not a fact: Escape, Ctrl+K again or
+    // close() while it waits takes it back, so the overlay doesn't open (and take the
+    // focus) later on its own (G4-4). Each open() has a token that close() outdates.
+    let opening = 0;
+    let waiting = false;
     function open() {
+      const mine = ++opening;
+      waiting = true;
+      loadCss().then(() => {
+        if (mine !== opening) return;
+        waiting = false;
+        show();
+      });
+    }
+
+    function show() {
+      if (!overlay.hidden) return;
       overlay.hidden = false;
       requestAnimationFrame(() => input.focus());
       // If the input is empty, show the discoverability panel.
@@ -33,6 +70,8 @@
     }
 
     function close() {
+      opening += 1;
+      waiting = false;
       overlay.hidden = true;
       input.value = "";
       results.innerHTML = "";
@@ -219,8 +258,10 @@
       const isModK = (e.ctrlKey || e.metaKey) && (e.key === "k" || e.key === "K");
       if (isModK) {
         e.preventDefault();
-        if (overlay.hidden) open();
+        if (overlay.hidden && !waiting) open();
         else close();
+      } else if (e.key === "Escape" && waiting) {
+        close();
       }
     });
 

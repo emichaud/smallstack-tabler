@@ -1154,7 +1154,16 @@ class _CRUDCreateBase(_CRUDFormDisplayMixin, _CRUDContextMixin, CreateView):
 
 
 #: The edit form's hidden input carrying the row version it was opened at.
-ROW_VERSION_INPUT = "_row_version"
+ROW_VERSION_INPUT = "_row_version"  # row_versions.FORM_INPUT
+
+
+def add_stale_version_error(form, request, exc) -> None:
+    """Say on ``form`` that the row moved on since the page was opened
+    (``exc`` a ``row_versions.VersionMismatch``), with the way to reload it.
+    For an edit view that saves on its own path rather than ``form_valid``."""
+    from .row_versions import stale_message
+
+    form.add_error(None, stale_message(request, exc))
 
 
 class _CRUDUpdateBase(_CRUDObjectPermissionMixin, _CRUDFormDisplayMixin, _CRUDContextMixin, UpdateView):
@@ -1181,16 +1190,22 @@ class _CRUDUpdateBase(_CRUDObjectPermissionMixin, _CRUDFormDisplayMixin, _CRUDCo
         # The version this page was opened at, posted back as _row_version so a
         # save doesn't overwrite a change made meanwhile (row_versions.py). A
         # re-shown form keeps the version first read, not the one now stored.
-        from . import row_versions
-
         posted = self.request.POST.get(ROW_VERSION_INPUT, "") if self.request.method == "POST" else ""
-        context["row_version"] = posted or row_versions.version_of(self.object)
+        context["row_version"] = posted or self.row_version(context.get("form"))
         context["row_version_input"] = ROW_VERSION_INPUT
         return self._inject_display_context(context, obj=self.object)
 
+    def row_version(self, form=None, *, lock=False) -> str:
+        """The version this page carries (row_versions.page_version): the row's
+        columns and the many-to-many fields its form shows or saves, not the
+        others (an account's page doesn't edit its groups; G5-2). A page that
+        saves another row too (the User Manager: the profile) adds it here."""
+        from . import row_versions
+
+        return row_versions.page_version(self.object, form or self.get_form_class(), lock=lock)
+
     def form_valid(self, form):
         from django.db import transaction
-        from django.utils.html import format_html
 
         from . import row_versions
 
@@ -1199,23 +1214,19 @@ class _CRUDUpdateBase(_CRUDObjectPermissionMixin, _CRUDFormDisplayMixin, _CRUDCo
             return self._save(form)
         with transaction.atomic():
             try:
-                row_versions.check(self.object, expected)
+                row_versions.compare(self.row_version(form, lock=True), expected)
             except row_versions.VersionMismatch as exc:
-                if exc.current:
-                    message = "Someone saved this since you opened it, so your changes weren't saved."
-                else:
-                    message = "This was deleted since you opened it, so your changes weren't saved."
-                form.add_error(
-                    None,
-                    format_html(
-                        '{} <a href="{}">Reload this page</a> to see it as it is now '
-                        "(copy anything you typed first).",
-                        message,
-                        self.request.path,
-                    ),
-                )
+                add_stale_version_error(form, self.request, exc)
                 return self.form_invalid(form)
             return self._save(form)
+
+    def form_invalid(self, form):
+        # The header, title and breadcrumb name the row as stored, not the
+        # values just refused (ModelForm validation wrote them onto it; G2-3).
+        from .row_versions import stored_copy
+
+        self.object = stored_copy(self.object)
+        return super().form_invalid(form)
 
     def _save(self, form):
         from django.core.exceptions import ValidationError
@@ -1236,7 +1247,10 @@ class _CRUDUpdateBase(_CRUDObjectPermissionMixin, _CRUDFormDisplayMixin, _CRUDCo
             # Changed since the page was opened (Y1-2): the form again, saying so,
             # with a way to the current version — never a 500.
             reload_link = format_html(
-                '{} <a href="{}">Reload this page</a> to see it as it is now.', str(exc), self.request.path
+                '<span class="stale-version">{} <a class="stale-version-reload" href="{}">Reload this page</a> '
+                "to see it as it is now (copy anything you typed first).</span>",
+                str(exc),
+                self.request.path,
             )
             form.add_error(None, reload_link)
             return self.form_invalid(form)

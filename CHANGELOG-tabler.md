@@ -32,11 +32,54 @@ name and are kept only for history.
 
 ## [Unreleased]
 
-### Changed
+## [0.40.0-tabler.1] - 2026-12-22
 
+Carries upstream **v0.40.0**, up from v0.39.0: one shared block for a form's
+errors on every edit page (the profile now on row versions too), a faster
+system dashboard on phones (cards start after first paint, edit-mode data and
+the card editor load on demand), linked-card and one-column arranging fixes,
+datasets and MCP refusing keys and argument types they don't take, the access
+API's user and group names redacted from the request log and log records,
+look-alike group names refused, Explorer scoped by a ModelAdmin's
+`get_queryset`, and a checked, capped `WEB_CONCURRENCY`. See
+[`CHANGELOG.md`](CHANGELOG.md) and [`UPGRADING.md`](UPGRADING.md).
+
+### Added
+- `apps/tabler/templates/smallstack/includes/form_errors.html`: Tabler's copy
+  of upstream's new shared form-errors block, a `alert alert-danger` (keeping
+  the `crud-form-errors` class). Every upstream edit page that includes it,
+  and the Tabler CRUD and profile forms, show a refused save the same way.
+- The Tabler profile edit page posts `_row_version` and shows the refusal.
+  Without it, the profile's new protection did nothing on this fork's form.
+  Covered by `apps/tabler/tests/test_profile_form_row_version.py`.
+- `apps/tabler/pytest_plugin.py` takes single tests by node id
+  (`file::Class::test`) as well as whole files.
+
+### Changed
 - `config/deploy.yml` sets `WEB_CONCURRENCY: "2"`, so production keeps the two
-  gunicorn workers it had before v0.39 (upstream now defaults to 1 and ships
-  the line commented out; keep this side on a merge conflict).
+  gunicorn workers it had before v0.39 (upstream defaults to 1 and ships the
+  line commented out; keep this side on a merge conflict).
+- `.tab-bar` scrolls sideways when its tabs don't fit (a phone), with faded
+  edges and the focus ring drawn inside the tab, as upstream's does.
+- The "Reload this page" link in the stale-save message reads as a link
+  inside the danger alert.
+- The Tabler footer carries `site-footer`, so upstream's footer and cookie
+  banner tests read it (the legal links were already there).
+
+### Notes
+- No conflicts.
+- Skipped as upstream chrome, by node id: the two `TestTopbarNav` render
+  tests, and PX-4's omnibar-stylesheet and admin-`forms.css` tests (the Tabler
+  navbar has no omnibar and the shell loads no admin form styles).
+- Two migrations apply on `make migrate` (`activity.0007_redact_route_params`,
+  `telemetry.0003_redact_route_params`); both redact stored rows and can't be
+  undone.
+- **Deploy:** the image's entrypoint now checks `WEB_CONCURRENCY` (a value
+  that isn't a whole number runs 1 worker) and caps it at 4 per CPU core. The
+  `"2"` set here is unaffected.
+- Verified: `make lint` (ruff, mypy, skill index), `manage.py check`,
+  `api_doctor` (11/0/0), and `make test` (7408 passed, 65 skipped); the
+  dashboard, profile form and a phone-width tab bar checked in a browser.
 
 ## [0.39.0-tabler.1] - 2026-12-20
 
